@@ -1,0 +1,33 @@
+[Unit]
+Description=FlyHub trigger engine (kprobe on xpad_play_effect, writes trigger rumble)
+Documentation=https://github.com/PHONE1X/flyhub
+After=systemd-udevd.service
+# The engine owns the kprobe and the pad socket; it must not restart in a loop
+# when the controller is away, since a missing pad is a normal state.
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/flyhub --engine
+Restart=always
+RestartSec=5
+# A rumble frame every 16 ms is cheap, but it must not be starved by a game.
+Nice=-5
+# Root is what tracefs needs. Everything else stays in the kernel and in hidraw.
+User=root
+Environment=FLYHUB_RUNTIME=/run/flyhub
+Environment=FLYHUB_SETTINGS=/var/lib/flyhub/triggers.json
+StateDirectory=flyhub
+RuntimeDirectory=flyhub
+RuntimeDirectoryMode=0755
+# tracefs is not mounted by us: if it is absent the engine says so and the UI
+# shows it, rather than silently presenting a dead engine as alive.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/flyhub /var/lib/flyhub
+NoNewPrivileges=no
+# The probe has to be created, removed and read.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_SYS_PTRACE
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

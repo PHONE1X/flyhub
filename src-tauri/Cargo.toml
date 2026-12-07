@@ -1,0 +1,32 @@
+[package]
+name = "flyhub"
+version = "0.1.0"
+description = "FlyHub: Flydigi Vader / dock companion"
+authors = ["PHONE1X"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/PHONE1X/flyhub"
+
+[lib]
+name = "flyhub_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-store = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hidapi = { version = "2", default-features = false, features = ["linux-static-hidraw", "windows-native"] }
+log = "0.4"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
