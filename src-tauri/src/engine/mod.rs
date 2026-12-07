@@ -241,7 +241,9 @@ mod tests {
     fn frame_bytes_are_the_documented_packet() {
         let f = rumble_frame(0xC0, 0x80, 0x20, 0x10);
         // report id, magic, command, length, four levels, checksum
-        assert_eq!(&f[..5], &[0x03, 0x5A, 0xA5, 0x12, 0x06]);
+        // The vendor node takes a leading zero, not the Apex 5's 0x03; with 0x03 the
+        // pad accepts the write and does nothing, which is the bug this pins.
+        assert_eq!(&f[..5], &[0x00, 0x5A, 0xA5, 0x12, 0x06]);
         assert_eq!(&f[5..9], &[0xC0, 0x80, 0x20, 0x10]);
         let sum: u8 = f[3..9].iter().fold(0u8, |a, b| a.wrapping_add(*b));
         assert_eq!(f[9], sum);

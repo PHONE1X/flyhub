@@ -5,11 +5,15 @@
 
   import Pad from "./views/Pad.svelte";
   import Dock from "./views/Dock.svelte";
+  import Motion from "./views/Motion.svelte";
+  import Buttons from "./views/Buttons.svelte";
+  import PadLight from "./views/PadLight.svelte";
+  import Profiles from "./views/Profiles.svelte";
   import Triggers from "./views/Triggers.svelte";
   import RumbleLab from "./views/RumbleLab.svelte";
   import About from "./views/About.svelte";
 
-  type Tab = "pad" | "dock" | "triggers" | "lab" | "about";
+  type Tab = "pad" | "dock" | "profiles" | "motion" | "buttons" | "light" | "triggers" | "lab" | "about";
 
   let tab: Tab = $state("pad");
   let padOnline = $state(false);
@@ -25,6 +29,10 @@
 
   const tabs: { id: Tab; label: string; icon: string }[] = [
     { id: "pad", label: "Controller", icon: "🎮" },
+    { id: "motion", label: "Gyroscope", icon: "🌀" },
+    { id: "buttons", label: "Buttons", icon: "⌨" },
+    { id: "profiles", label: "Profiles", icon: "🎛" },
+    { id: "light", label: "Pad light", icon: "🅾" },
     { id: "dock", label: "Dock", icon: "💡" },
     { id: "triggers", label: "Triggers", icon: "⚡" },
     { id: "lab", label: "Rumble lab", icon: "🎚" },
@@ -90,6 +98,14 @@
       <Pad {notify} {padOnline} />
     {:else if tab === "dock"}
       <Dock {notify} {dockOnline} />
+    {:else if tab === "motion"}
+      <Motion {notify} />
+    {:else if tab === "buttons"}
+      <Buttons {notify} />
+    {:else if tab === "light"}
+      <PadLight {notify} />
+    {:else if tab === "profiles"}
+      <Profiles {notify} />
     {:else if tab === "triggers"}
       <Triggers {notify} {padOnline} />
     {:else if tab === "lab"}

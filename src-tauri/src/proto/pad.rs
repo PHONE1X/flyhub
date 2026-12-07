@@ -16,12 +16,21 @@ use super::{checksum, round_js, MAGIC1, MAGIC2};
 use crate::hid::HidDevice;
 use serde::Serialize;
 
-pub const REPORT_ID_OUT: u8 = 0x03;
+/// Report id of the vendor command collection.
+///
+/// **0x00, not 0x03.** The `0x03` in openflydigi's notes belongs to the Apex 5;
+/// on the Vader 5 Pro's vendor node every command — rumble included — is written
+/// with a leading zero, exactly like the Python tools this was ported from. With
+/// `0x03` the pad accepts the write (hidapi returns Ok) and then does nothing at
+/// all, which is the worst possible failure mode: silent, and it looks like the
+/// feature is broken rather than the framing.
+pub const REPORT_ID_OUT: u8 = 0x00;
 pub const PACKET_LEN: usize = 32;
 
 pub const CMD_INFO: u8 = 0x01;
 pub const CMD_RUMBLE: u8 = 0x12;
 pub const CMD_XINPUT_MODE: u8 = 0x11;
+pub const CMD_RAW_DATA: u8 = 0x17;
 
 /// The magic the vendor stream in uses for live input.
 pub const LIVE_REPORT: u8 = 0xEF;
@@ -115,8 +124,27 @@ impl PadHandle {
             .map_err(|e| e.to_string())
     }
 
+    /// Restores plain XInput when it goes out of scope.
+    ///
+    /// Test mode is a mode the pad *stays* in: if the process that switched it
+    /// dies — a crash, a Ctrl+C, a kill — the pad keeps sending vendor reports
+    /// and stops looking like a normal Xbox pad, and Steam stops seeing it until
+    /// the controller is unplugged. So test mode is never entered bare: this
+    /// guard holds the mode and puts it back on every exit path, normal or not,
+    /// plus a signal handler for the paths `Drop` never sees.
+    /// Raw data on for as long as the guard lives, and off again after.
+    ///
+    /// This is the safe mode: it adds the vendor stream without touching what
+    /// makes the pad a controller. The guard exists so a panic or an early return
+    /// cannot leave the pad streaming after the app is gone.
+    pub fn hold_raw_data(&self) -> RawDataGuard<'_> {
+        let ok = self.set_raw_data(true).is_ok();
+        RawDataGuard { pad: self, on: ok }
+    }
+
     /// Keep the pad in XInput mode. Called on every (re)connect.
     pub fn assert_xinput(&self) -> Result<bool, String> {
+
         for f in XINPUT_INIT {
             self.write_frame(&f)?;
             std::thread::sleep(std::time::Duration::from_millis(60));
@@ -154,6 +182,180 @@ impl PadHandle {
             }
         }
         Ok(out)
+    }
+
+    /// Command `0x17`: turn the vendor channel's raw-data stream on.
+    ///
+    /// **This is not test mode.** The two are different commands and it matters:
+    /// test mode (`0x11` with the mode byte set) is what stops the pad being a
+    /// controller — XInput goes silent and Steam loses it until it is unplugged.
+    /// Raw data (`0x17`) turns on the same vendor report without that: measured
+    /// on this hardware, with `0x17` on, buttons arrive in the vendor report
+    /// (`b11=10` for A), the gyro moves, **and** evdev keeps delivering events.
+    ///
+    /// `5A A5 17 07 01 01 FF FF FF <sum>`: controller data on, raw on, the other
+    /// three flags left alone.
+    pub fn set_raw_data(&self, on: bool) -> Result<(), String> {
+        let payload = [0x01u8, if on { 0x01 } else { 0x00 }, 0xFF, 0xFF, 0xFF];
+        self.write_frame(&frame(CMD_RAW_DATA, &payload))?;
+        Ok(())
+    }
+
+    /// One live report, if one arrives within `timeout_ms`.
+    pub fn read_input(&self, timeout_ms: u64) -> Result<Option<crate::proto::motion::Input>, String> {
+        let mut buf = [0u8; 64];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        while std::time::Instant::now() < deadline {
+            match self.dev.dev.read_timeout(&mut buf, 20) {
+                Ok(n) if n > 0 => {
+                    if let Some(input) = crate::proto::motion::parse(&buf[..n]) {
+                        return Ok(Some(input));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Command 23: auto-sleep period. 0 (or 255) keeps the pad awake.
+    ///
+    /// The pad does not report the current value — command 48, which the SDK
+    /// reads it with, goes unanswered on this firmware — so this writes and takes
+    /// the echoed byte as the confirmation. The reply is `5a a5 17 01 00 <value>`.
+    pub fn set_sleep_time(&self, value: u8) -> Result<u8, String> {
+        self.write_frame(&frame(23, &[value]))?;
+        let mut buf = [0u8; 64];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            match self.dev.dev.read_timeout(&mut buf, 50) {
+                Ok(n) if n > 5 => {
+                    let d = &buf[..n];
+                    if d[0] == MAGIC1 && d[1] == MAGIC2 && d[2] == 0x17 {
+                        return Ok(d[5]);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("the pad did not acknowledge the sleep setting".into())
+    }
+
+    /// Read one mapping profile: `0xA3 [cfgId, pkgSize]`, answered in numbered
+    /// 20-byte packets.
+    pub fn read_profile(&self, slot: u8) -> Result<Vec<u8>, String> {
+        self.read_blob(0xA3, &[slot, 20], 2500, 20)
+    }
+
+    /// Write one mapping profile back: `0xA4` header, then `0xA5` packs.
+    pub fn write_profile(&self, slot: u8, blob: &[u8]) -> Result<(), String> {
+        if blob.len() != crate::proto::profile::BLOB_LEN {
+            return Err(format!(
+                "profile blob must be {} bytes, got {}",
+                crate::proto::profile::BLOB_LEN,
+                blob.len()
+            ));
+        }
+        self.write_blob_packets(0xA4, &[slot], 0xA5, blob)
+    }
+
+    /// Ask the pad to apply a profile: `0xA2 [cfgId]`.
+    pub fn apply_profile(&self, slot: u8) -> Result<(), String> {
+        self.write_frame(&frame(0xA2, &[slot]))?;
+        Ok(())
+    }
+
+    /// Persist the working profile into a slot: `0xA6 [cfgId]`.
+    pub fn save_profile(&self, slot: u8) -> Result<(), String> {
+        self.write_frame(&frame(0xA6, &[slot]))?;
+        Ok(())
+    }
+
+    /// Which slot is live: `0xA1`, answered as a nibble.
+    pub fn active_profile(&self) -> Result<u8, String> {
+        let replies = self.ask(0xA1, 500)?;
+        let reply = replies
+            .first()
+            .ok_or("the pad did not answer the active-profile read")?;
+        if reply.len() < 6 {
+            return Err("short active-profile reply".into());
+        }
+        let raw = reply[5];
+        // Values 4..7 are the same four slots with a flag set.
+        Ok(if (4..=7).contains(&raw) { raw - 4 } else { raw })
+    }
+
+    /// Read a blob (lighting, mapping). The pad answers in numbered packets,
+    /// each carrying its index, so they are stitched together here.
+    ///
+    /// `a7`-style reads take the active profile id as a second byte; the lighting
+    /// read takes the id and the packet size. 0/20 is what the vendor app sends.
+    pub fn read_blob(&self, cmd: u8, payload: &[u8], wait_ms: u64, chunk: usize) -> Result<Vec<u8>, String> {
+        self.write_frame(&frame(cmd, payload))?;
+        let mut parts: std::collections::BTreeMap<u8, Vec<u8>> = Default::default();
+        let mut total: Option<u8> = None;
+        let mut buf = [0u8; 64];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        while std::time::Instant::now() < deadline {
+            match self.dev.dev.read_timeout(&mut buf, 40) {
+                Ok(n) if n > 6 => {
+                    let d = &buf[..n];
+                    if d[0] == MAGIC1 && d[1] == MAGIC2 && d[2] == cmd {
+                        total = Some(d[3]);
+                        parts.insert(d[4], d[6..n.min(6 + chunk)].to_vec());
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            if let Some(t) = total {
+                if parts.len() as u8 >= t {
+                    break;
+                }
+            }
+        }
+        let total = total.ok_or("the pad did not answer the blob read")?;
+        let mut out = Vec::new();
+        for i in 0..total {
+            out.extend_from_slice(parts.get(&i).ok_or_else(|| format!("blob packet {i} missing"))?);
+        }
+        Ok(out)
+    }
+
+    /// Write a blob in numbered packets: `<start cmd> [extra..., idx, nPkts,
+    /// pkgSize]`, then `<pack cmd> [pktNum, data...]` for each.
+    ///
+    /// The mapping commands use 0xA4/0xA5 and take the slot as an extra byte; the
+    /// lighting commands use 168/169. Both follow the same shape, so one writer
+    /// covers them.
+    pub fn write_blob_packets(
+        &self,
+        start_cmd: u8,
+        extra: &[u8],
+        pack_cmd: u8,
+        blob: &[u8],
+    ) -> Result<(), String> {
+        const CHUNK: usize = 20;
+        let packs: Vec<&[u8]> = blob.chunks(CHUNK).collect();
+        let total = packs.len() as u8;
+        let mut head = extra.to_vec();
+        head.extend_from_slice(&[0, total, CHUNK as u8]);
+        self.write_frame(&frame(start_cmd, &head))?;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        for (index, pack) in packs.iter().enumerate() {
+            let mut payload = vec![index as u8];
+            payload.extend_from_slice(pack);
+            self.write_frame(&frame(pack_cmd, &payload))?;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    /// Write a lighting blob: 168 header, then 169 packs, no slot byte.
+    pub fn write_blob(&self, cmd_start: u8, blob: &[u8]) -> Result<(), String> {
+        self.write_blob_packets(cmd_start, &[], cmd_start + 1, blob)
     }
 
     pub fn status(&self) -> Result<PadStatus, String> {
@@ -281,4 +483,32 @@ pub fn wedge_centres() -> Vec<(f64, f64)> {
 
 pub fn _unused_round() -> i32 {
     round_js(0.5)
+}
+
+
+/// Turn the vendor stream off, for the signal path where no guard runs.
+pub fn stop_raw_data_now() {
+    if let Ok(pad) = PadHandle::open() {
+        let _ = pad.set_raw_data(false);
+    }
+}
+
+/// Keeps the vendor stream on for as long as it lives.
+///
+/// It borrows the handle on purpose: a second `PadHandle` on the same hidraw node
+/// is a second file descriptor, and hidraw hands each queued report to whichever
+/// reader asks first — so opening a second silently steals the live stream from
+/// the first. That was the bug that made motion work in a standalone probe and
+/// read zero inside the app.
+pub struct RawDataGuard<'a> {
+    pad: &'a PadHandle,
+    on: bool,
+}
+
+impl Drop for RawDataGuard<'_> {
+    fn drop(&mut self) {
+        if self.on {
+            let _ = self.pad.set_raw_data(false);
+        }
+    }
 }

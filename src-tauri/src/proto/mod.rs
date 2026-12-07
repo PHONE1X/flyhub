@@ -8,6 +8,10 @@
 //! * `triggers` — the adaptive-trigger engine (depth gating, detent, accent).
 
 pub mod dock;
+pub mod motion;
+pub mod padled;
+pub mod profile;
+pub mod remap;
 pub mod effects;
 pub mod pad;
 pub mod triggers;

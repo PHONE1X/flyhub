@@ -24,6 +24,15 @@ the Flydigi CD2 charging dock. Linux and Windows, one window, no vendor cloud.
 - Frame uploader: the cat animation, a clock, and anything else you can draw on
   the 162-LED wedge.
 
+**Profiles**
+- The pad's own four slots, read and written: any of the nine extra buttons
+  (M1–M4, C, Z, LM, RM, O) to any target, written into the controller's flash so
+  it works with no software running, on any OS.
+- A write counter is shown for what it is; the whole 840-byte blob is carried
+  through untouched, so macros and curves survive an edit.
+- Keep-awake: the pad leaves the USB bus entirely when it sleeps, and cannot be
+  woken by a command, so the app can turn sleep off for long sessions.
+
 **Adaptive triggers**
 - The two grip motors' rumble carried into the two trigger motors, shaped by how
   far the trigger is pulled: silent when released (that is the plastic rattle),
