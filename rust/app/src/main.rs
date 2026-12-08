@@ -564,7 +564,7 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
+    let r = eframe::run_native(
         "FlyHub",
         options,
         Box::new(|cc| {
@@ -572,5 +572,14 @@ fn main() -> eframe::Result<()> {
             theme::apply(&cc.egui_ctx);
             Ok(Box::new(App::new()))
         }),
-    )
+    );
+    if let Err(e) = &r {
+        // Not a panic, but the window is gone all the same: leave a note.
+        let _ = std::fs::create_dir_all(config_dir());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config_dir().join("crash.log")) {
+            use std::io::Write;
+            let _ = writeln!(f, "window ended with an error: {e}");
+        }
+    }
+    r
 }

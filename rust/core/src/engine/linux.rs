@@ -59,7 +59,9 @@ fn probe_thread(shared: Arc<Shared>) {
                         }
                         let mut l = shared.levels.lock().unwrap();
                         l.set((strong >> 8) as u8, (weak >> 8) as u8);
+                        drop(l);
                         shared.stats.lock().unwrap().events += 1;
+                        shared.event_seq.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }

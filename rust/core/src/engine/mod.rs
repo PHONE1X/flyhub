@@ -88,6 +88,10 @@ pub struct Shared {
     pub test_start: Mutex<Instant>,
     /// Latest levels from the game's sound and when they came.
     pub audio: Mutex<(u8, u8, Instant)>,
+    /// Bumped on every rumble event from the game. xpad sends the game's own
+    /// packet to the pad at that moment and it overwrites the trigger motors,
+    /// so the writer re-sends its frame right after.
+    pub event_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -102,6 +106,7 @@ impl Shared {
             test: Mutex::new(None),
             test_start: Mutex::new(Instant::now()),
             audio: Mutex::new((0, 0, Instant::now())),
+            event_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -206,6 +211,9 @@ impl Composer {
             (l.grip_l, l.grip_r, l.at)
         };
         let mut pos = *shared.pos.lock().unwrap();
+        // The grips are sent at exactly the game's level: xpad sends that same
+        // level too, and two different values alternating is a buzz.
+        let (raw_gl, raw_gr) = (gl, gr);
         // Games under Proton often send a few percent of the motor range; in
         // auto mode lift the game's own rumble to a usable level, judged
         // against what this game has sent lately.
@@ -286,7 +294,8 @@ impl Composer {
             return Frame::default();
         }
         if auto_on {
-            return self.auto_frame(&settings, gl, gr, pos, now);
+            let f = self.auto_frame(&settings, gl, gr, pos, now);
+            return Frame { grip_l: raw_gl, grip_r: raw_gr, ..f };
         }
 
         let level = gl.max(gr);
@@ -326,7 +335,17 @@ where
     let mut composer = Composer::new();
     let mut last: Option<Frame> = None;
     let mut last_sent = Instant::now() - REFRESH;
+    let mut last_seq = shared.event_seq.load(Ordering::Relaxed);
     while !stop.load(Ordering::Relaxed) {
+        // A game event just went out through xpad as well, and that packet
+        // reset the trigger motors. Land our frame right after it — waiting for
+        // the 250 ms refresh was the on/off rattle.
+        let seq = shared.event_seq.load(Ordering::Relaxed);
+        let overwritten = seq != last_seq;
+        last_seq = seq;
+        if overwritten {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let now = Instant::now();
         // Factory mode: FlyHub leaves the pad alone so its own firmware drives
         // the triggers. One zero frame stops anything we started, then silence.
@@ -344,7 +363,8 @@ where
         let refresh_due =
             (frame.trig_l != 0 || frame.trig_r != 0) && now.duration_since(last_sent) > REFRESH;
         let gap = if frame.trig_l >= 200 || frame.trig_r >= 200 { CLICK_GAP } else { MIN_GAP };
-        if (changed || refresh_due) && now.duration_since(last_sent) >= gap {
+        let must = overwritten && (frame.trig_l != 0 || frame.trig_r != 0);
+        if must || ((changed || refresh_due) && now.duration_since(last_sent) >= gap) {
             match send(&rumble_frame(frame.grip_l, frame.grip_r, frame.trig_l, frame.trig_r)) {
                 Ok(()) => {
                     last = Some(frame);
