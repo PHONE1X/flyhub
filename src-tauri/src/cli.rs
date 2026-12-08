@@ -24,7 +24,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let st = p.status()?;
             println!("path      {}", p.path());
             println!("firmware  {}", if st.firmware.is_empty() { "—" } else { &st.firmware });
-            println!("battery   {}/6{}", st.battery, if st.charging { " (charging)" } else { "" });
+            println!(
+                "battery   {}/6  ~{}%{}",
+                st.battery,
+                st.percent,
+                if st.charging { " (charging)" } else { "" }
+            );
             Ok(())
         }
         ("pad", "xinput") => {
@@ -294,6 +299,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             // Give udev a moment to publish the node, then report it, so a live
             // check can point evtest at the right device.
             std::thread::sleep(std::time::Duration::from_millis(400));
+            #[cfg(target_os = "linux")]
             if let Some(node) = find_flyhub_kbd() {
                 println!("keyboard node: {node}");
             }
@@ -311,12 +317,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .unwrap_or_default();
             let mut out = crate::output_open()?;
             std::thread::sleep(std::time::Duration::from_millis(400));
+            #[cfg(target_os = "linux")]
             if let Some(node) = find_flyhub_kbd() {
                 println!("keyboard node: {node}");
             }
+            #[cfg(target_os = "linux")]
             match crate::input::EvdevPad::open_verbose() {
                 (Some(_), _) => println!("pad node: ok"),
                 (None, notes) => println!("pad node FAILED: {notes:?}"),
+            }
+            #[cfg(not(target_os = "linux"))]
+            match crate::input::EvdevPad::open() {
+                Ok(_) => println!("pad: XInput ok"),
+                Err(e) => println!("pad FAILED: {e}"),
             }
             let sink: Box<dyn crate::output::Sink + Send> = Box::new(out);
             let service = crate::service::PadService::start(remap, sink);
@@ -475,6 +488,7 @@ fn usage() -> String {
 
 
 /// The event node of the virtual keyboard, read out of /proc.
+#[cfg(target_os = "linux")]
 fn find_flyhub_kbd() -> Option<String> {
     let content = std::fs::read_to_string("/proc/bus/input/devices").ok()?;
     for block in content.split("\n\n") {

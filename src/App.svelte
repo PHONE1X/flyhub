@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
+  import { i18n } from "./lib/i18n.svelte";
 
   import Pad from "./views/Pad.svelte";
   import Dock from "./views/Dock.svelte";
@@ -27,17 +28,17 @@
     toastTimer = setTimeout(() => (toast = null), 4200);
   }
 
-  const tabs: { id: Tab; label: string; icon: string }[] = [
-    { id: "pad", label: "Controller", icon: "🎮" },
-    { id: "motion", label: "Gyroscope", icon: "🌀" },
-    { id: "buttons", label: "Buttons", icon: "⌨" },
-    { id: "profiles", label: "Profiles", icon: "🎛" },
-    { id: "light", label: "Pad light", icon: "🅾" },
-    { id: "dock", label: "Dock", icon: "💡" },
-    { id: "triggers", label: "Triggers", icon: "⚡" },
-    { id: "lab", label: "Rumble lab", icon: "🎚" },
-    { id: "about", label: "About", icon: "ⓘ" },
-  ];
+  const tabs = $derived([
+    { id: "pad" as Tab, label: i18n.t("nav.pad"), icon: "🎮" },
+    { id: "motion" as Tab, label: i18n.t("nav.motion"), icon: "🌀" },
+    { id: "buttons" as Tab, label: i18n.t("nav.buttons"), icon: "⌨" },
+    { id: "profiles" as Tab, label: i18n.t("nav.profiles"), icon: "🎛" },
+    { id: "light" as Tab, label: i18n.t("nav.light"), icon: "🅾" },
+    { id: "dock" as Tab, label: i18n.t("nav.dock"), icon: "💡" },
+    { id: "triggers" as Tab, label: i18n.t("nav.triggers"), icon: "⚡" },
+    { id: "lab" as Tab, label: i18n.t("nav.lab"), icon: "🎚" },
+    { id: "about" as Tab, label: i18n.t("nav.about"), icon: "ⓘ" },
+  ]);
 
   async function refreshDevices() {
     try {
@@ -70,7 +71,7 @@
       <div class="brand-mark">F</div>
       <div>
         <div class="brand-name">FlyHub</div>
-        <div class="brand-sub">Vader 5 Pro · CD2</div>
+        <div class="brand-sub">{i18n.t("app.tagline")}</div>
       </div>
     </div>
 
@@ -88,8 +89,13 @@
     <div class="nav-spacer"></div>
 
     <div class="device-chip">
-      <span><span class="dot" class:on={padOnline}></span> Controller</span>
-      <span><span class="dot" class:on={dockOnline}></span> Charging dock</span>
+      <span><span class="dot" class:on={padOnline}></span> {i18n.t("nav.pad")}</span>
+      <span><span class="dot" class:on={dockOnline}></span> {i18n.t("nav.dock")}</span>
+      <button
+        class="lang-toggle"
+        onclick={() => i18n.set(i18n.lang === "ru" ? "en" : "ru")}
+        title={i18n.t("common.language")}
+      >{i18n.lang === "ru" ? "EN" : "RU"}</button>
     </div>
   </aside>
 

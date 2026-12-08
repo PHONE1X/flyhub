@@ -180,12 +180,18 @@ pub fn stats() -> Result<crate::commands::TriggerStats, String> {
     }
     #[cfg(not(unix))]
     {
-        let shared = local();
+        // Bind the Arc to a named local first: `local()` returns a temporary, and
+        // locking through it in an expression that outlives the statement is what
+        // the borrow checker rejects.
+        let shared: std::sync::Arc<crate::engine::Shared> = local();
+        let stats = shared.stats.lock().unwrap().clone();
+        let settings = shared.settings.lock().unwrap().clone();
+        let enabled = shared.enabled.load(Ordering::Relaxed);
         Ok(crate::commands::TriggerStats {
             running: true,
-            stats: shared.stats.lock().unwrap().clone(),
-            settings: shared.settings.lock().unwrap().clone(),
-            enabled: shared.enabled.load(Ordering::Relaxed),
+            stats,
+            settings,
+            enabled,
             platform: platform_name(),
         })
     }

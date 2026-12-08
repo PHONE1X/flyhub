@@ -30,7 +30,15 @@ pub const PACKET_LEN: usize = 32;
 pub const CMD_INFO: u8 = 0x01;
 pub const CMD_RUMBLE: u8 = 0x12;
 pub const CMD_XINPUT_MODE: u8 = 0x11;
-pub const CMD_RAW_DATA: u8 = 0x17;
+/// Command 17 (0x11): enable the vendor channel's raw-data stream.
+///
+/// **This was `0x17` (23) and that is the sleep command.** Every "enable raw
+/// data" call this app made was really telling the pad to go to sleep, which is
+/// why it kept vanishing off the USB bus mid-session. 17 decimal is 0x11.
+pub const CMD_RAW_DATA: u8 = 17;
+
+/// Command 23: the auto-sleep period.
+pub const CMD_SLEEP: u8 = 23;
 
 /// The magic the vendor stream in uses for live input.
 pub const LIVE_REPORT: u8 = 0xEF;
@@ -88,6 +96,10 @@ pub struct PadStatus {
     /// Nibble 0..6 — 6 means charging.
     pub battery: u8,
     pub charging: bool,
+    /// The same level as the percent the pad's own UI shows: six steps, so each
+    /// is about 17%. Not a fuel gauge, and presented as a step count rather than
+    /// a percentage for that reason.
+    pub percent: u8,
 }
 
 /// Battery nibble live on the 0xEF stream: offset 7 is the level, offset 8 the
@@ -225,7 +237,7 @@ impl PadHandle {
     /// reads it with, goes unanswered on this firmware — so this writes and takes
     /// the echoed byte as the confirmation. The reply is `5a a5 17 01 00 <value>`.
     pub fn set_sleep_time(&self, value: u8) -> Result<u8, String> {
-        self.write_frame(&frame(23, &[value]))?;
+        self.write_frame(&frame(CMD_SLEEP, &[value]))?;
         let mut buf = [0u8; 64];
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
         while std::time::Instant::now() < deadline {
@@ -353,18 +365,30 @@ impl PadHandle {
         Ok(())
     }
 
-    /// Write a lighting blob: 168 header, then 169 packs, no slot byte.
+    /// Write a lighting blob: 168 header then 169 packs.
+    ///
+    /// Command 168 takes **four** bytes — `cfgId, startIndex, packetNum,
+    /// packetSize` — and cfgId is 0 for the lighting store. Sending three (as
+    /// this did at first) shifts every field by one, so the pad accepted the
+    /// header and then ignored the packs: the write looked successful and
+    /// nothing changed on the ring.
     pub fn write_blob(&self, cmd_start: u8, blob: &[u8]) -> Result<(), String> {
-        self.write_blob_packets(cmd_start, &[], cmd_start + 1, blob)
+        self.write_blob_packets(cmd_start, &[0], cmd_start + 1, blob)
     }
 
     pub fn status(&self) -> Result<PadStatus, String> {
         let replies = self.ask(CMD_INFO, 400)?;
         let mut st = PadStatus::default();
         if let Some(r) = replies.first() {
-            if r.len() > 9 {
-                st.battery = r[7].min(6);
-                st.charging = st.battery == 6 || r.get(8).copied() == Some(1);
+            if r.len() > 12 {
+                // Battery lives in the low nibble of byte 11, not byte 7: a live
+                // heartbeat on firmware 5.3.0.4 reads `... 00 03 45 01 ...`, and
+                // 3 there is the level. Byte 7 is zero on every read.
+                let raw = r[11] & 0x0F;
+                st.battery = raw.min(6);
+                // 6 is Flydigi's "charging" sentinel; anything else is a level.
+                // Byte 12 is not a charging flag — it read 0x45 while on battery.
+                st.charging = raw == 6;
             }
             if r.len() > 17 {
                 let version = format!(
@@ -379,6 +403,11 @@ impl PadHandle {
                 }
             }
         }
+        st.percent = if st.charging {
+            100
+        } else {
+            (st.battery.min(5) as u16 * 100 / 5) as u8
+        };
         Ok(st)
     }
 }

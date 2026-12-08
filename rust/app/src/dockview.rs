@@ -1,0 +1,336 @@
+//! Dock page, and the "keeper" that puts the picture back after the pad sleeps.
+
+use crate::{theme, App};
+use eframe::egui;
+use flyhub_core::proto::{dock, effects};
+use std::time::Duration;
+
+/// Exactly what was last sent to the dock, so the keeper can send it again.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct DockKeep {
+    /// Put the picture back when the firmware turns the dock dark.
+    pub enabled: bool,
+    pub mode: u8,
+    pub brightness: u8,
+    pub period: u8,
+    pub direction: u8,
+    pub colours: Vec<(u8, u8, u8)>,
+    pub frames: Vec<Vec<(u8, u8, u8)>>,
+    pub encode: bool,
+    /// Grey floor for animations (second half of the sparks fix).
+    pub background: u8,
+}
+
+pub fn send(k: &DockKeep) -> Result<(), String> {
+    let d = dock::DockHandle::open()?;
+    // One frame of the new picture first, so the upload does not show a mix of
+    // old and new frames while the packets go in.
+    if k.frames.len() > 1 {
+        let _ = d.write_led_config(k.mode, k.brightness, k.period, k.direction, &k.colours, &k.frames[..1], k.encode);
+    }
+    d.write_led_config(k.mode, k.brightness, k.period, k.direction, &k.colours, &k.frames, k.encode).map(|_| ())
+}
+
+fn remember(k: &DockKeep) {
+    let mut stored: DockKeep = crate::load_json("dock-keep.json");
+    let enabled = stored.enabled;
+    stored = k.clone();
+    stored.enabled = enabled;
+    let _ = crate::save_json("dock-keep.json", &stored);
+}
+
+fn upload(app: &mut App, k: DockKeep, ok: &'static str) {
+    // Up to 1 900 packets: never on the UI thread.
+    app.bg_write(ok, move || {
+        let r = send(&k);
+        if r.is_ok() {
+            remember(&k);
+        }
+        r
+    }, reread_dock);
+}
+
+fn reread_dock(app: &mut App) {
+    app.dock_info = None;
+    app.dock_led = None;
+    app.dock_retry = std::time::Instant::now() - Duration::from_secs(60);
+}
+
+/// Background loop: watch the dock's 239 report; when a pad goes onto the dock
+/// with "Intelligent start" on, the firmware darkens the dock as the pad falls
+/// asleep — wait for that, then send the remembered picture again.
+pub fn keeper_loop() {
+    let mut was_charging: Option<u8> = None;
+    loop {
+        let keep: DockKeep = crate::load_json("dock-keep.json");
+        if !keep.enabled || keep.frames.is_empty() {
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        }
+        let Ok(dev) = flyhub_core::hid::find_dock() else {
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        };
+        let mut buf = [0u8; 64];
+        let mut latest = None;
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            match dev.dev.read_timeout(&mut buf, 200) {
+                Ok(n) if n > 9 && buf[0] == 0x5A && buf[2] == 0xEF => latest = Some(buf[7]),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        drop(dev);
+        let Some(charging) = latest else { continue };
+        if was_charging == Some(0) && charging == 1 {
+            // Pad placed: wait until it drops off USB (asleep), then restore.
+            for _ in 0..40 {
+                let pad = flyhub_core::hid::list_flydigi().unwrap_or_default().iter().any(|n| n.product_id == 0x2401);
+                if !pad {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            let _ = send(&keep);
+        }
+        was_charging = Some(charging);
+    }
+}
+
+pub fn dock(ui: &mut egui::Ui, app: &mut App) {
+    let ru = app.ru;
+    let t = move |a: &'static str, b: &'static str| if ru { a } else { b };
+    theme::head(ui, t("Док-станция", "Dock"), t("Flydigi CD2 — 162 светодиода, режимы зарядки", "Flydigi CD2 — 162 LEDs, charging modes"));
+    if !app.dock_online {
+        theme::gate(ui, t("Док не подключён по USB.", "Dock not connected."));
+        return;
+    }
+    if app.dock_info.is_none() && !app.is_busy("dock") && !app.is_busy("write") && app.dock_retry.elapsed() > Duration::from_secs(5) {
+        app.dock_retry = std::time::Instant::now();
+        app.bg("dock", || {
+            let (info, led) = match dock::DockHandle::open() {
+                Ok(d) => (d.full_info().ok(), d.read_led().ok()),
+                Err(_) => (None, None),
+            };
+            Box::new(move |app: &mut App| {
+                app.dock_info = info;
+                app.dock_led = led;
+            })
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        let fw = app.dock_info.as_ref().and_then(|i| i.firmware.clone()).unwrap_or_else(|| "—".into());
+        theme::stat(ui, t("Прошивка", "Firmware"), &fw, theme::TXT1);
+        let mode = app.dock_led.as_ref().map(|l| l.mode_name.clone()).unwrap_or_else(|| "—".into());
+        theme::stat(ui, t("Свет сейчас", "Light now"), &mode, theme::TXT1);
+    });
+    ui.add_space(10.0);
+
+    let mut keep: DockKeep = crate::load_json("dock-keep.json");
+    if keep.background == 0 && keep.frames.is_empty() {
+        keep.background = 10;
+    }
+
+    theme::card(ui, t("Пад на доке", "Pad on the dock"), |ui| {
+        let info = app.dock_info.clone().unwrap_or_default();
+        let mut sleep = info.sleep_when_charging;
+        theme::row(ui, t("Пад засыпает на доке", "Pad sleeps on the dock"), Some(t(
+            "Поставил — пад уснул и заряжается. Снял — сам включился примерно за секунду. Производитель называет это «Intelligent start».",
+            "Docked: the pad sleeps and charges. Lifted: it wakes on its own.",
+        )), |ui| {
+            if theme::toggle(ui, &mut sleep) {
+                app.bg_write(t("Сон на доке: записано", "Saved"), move || dock::DockHandle::open().and_then(|d| d.set_sleep_when_charging(sleep)), reread_dock);
+            }
+        });
+        theme::row(ui, t("Картинка остаётся", "Keep the picture"), Some(t(
+            "Прошивка гасит свет дока, когда пад засыпает. FlyHub сразу возвращает последнюю картинку или анимацию, которую ты поставил. Работает, пока запущен FlyHub или его фоновая служба.",
+            "The firmware darkens the dock as the pad sleeps; FlyHub puts your last picture back.",
+        )), |ui| {
+            if theme::toggle(ui, &mut keep.enabled) {
+                let _ = crate::save_json("dock-keep.json", &keep);
+            }
+        });
+        let mut show = info.show_animation_when_charging;
+        theme::row(ui, t("Заводская анимация заряда", "Stock charge animation"), Some(t(
+            "Несовместима с «Пад засыпает на доке» — проверено: пад пропадает, док тёмный.",
+            "Incompatible with pad-sleeps-on-dock.",
+        )), |ui| {
+            if theme::toggle(ui, &mut show) {
+                app.bg_write(t("Анимация заряда: записано", "Saved"), move || dock::DockHandle::open().and_then(|d| d.send(dock::CMD_SHOW_ANIMATION, &[show as u8], 500, 32).map(|_| ())), reread_dock);
+            }
+        });
+        let mut sync = info.led_sync;
+        theme::row(ui, t("Синхронизация света с падом", "Light sync with the pad"), None, |ui| {
+            if theme::toggle(ui, &mut sync) {
+                app.bg_write(t("Синхронизация: записано", "Saved"), move || dock::DockHandle::open().and_then(|d| d.set_led_sync(sync)), reread_dock);
+            }
+        });
+        let mut close = info.close_with_system;
+        theme::row(ui, t("Гаснуть вместе с компьютером", "Turn off with the PC"), None, |ui| {
+            if theme::toggle(ui, &mut close) {
+                app.bg_write(t("Гаснуть с ПК: записано", "Saved"), move || dock::DockHandle::open().and_then(|d| d.set_close_with_system(close)), reread_dock);
+            }
+        });
+    });
+
+    theme::card(ui, t("Без зелёных искр", "No green sparks"), |ui| {
+        theme::hint(ui, t(
+            "Два правила вместе. 1) Каждый цвет либо 0, либо от 32: на тусклых значениях первым загорается зелёный кристалл. 2) В анимациях фон не чисто чёрный, а очень тусклый серый: искры бывают только при смене кадров, а с тусклым фоном их в 15 раз меньше. Неподвижные картинки остаются с настоящим чёрным.",
+            "1) every channel is 0 or ≥32; 2) animations use a very dim grey instead of black. Static pictures keep true black.",
+        ));
+        ui.add_space(4.0);
+        theme::row(ui, t("Фикс включён", "Fix on"), None, |ui| { theme::toggle(ui, &mut app.dock_spark_fix); });
+        if theme::slider_row(ui, t("Яркость фона анимаций", "Animation background"), Some(t("0 — чёрный (могут быть искры), 8–14 — почти не заметно.", "0 = black.")), &mut keep.background, 0..=30) {
+            let _ = crate::save_json("dock-keep.json", &keep);
+        }
+    });
+
+    theme::card(ui, t("Эффекты", "Effects"), |ui| {
+        let modes: [(&str, &str, &str); 7] = [
+            ("pulse", "Пульс", "Pulse"), ("breath", "Дыхание", "Breath"), ("gradient", "Градиент", "Gradient"),
+            ("wave-gradient", "Волна", "Wave"), ("rainbow", "Радуга", "Rainbow"), ("diagonal-flow", "Диагональ", "Diagonal"),
+            ("solid", "Ровный цвет", "Solid"),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for (id, r, e) in modes {
+                let sel = app.dock_mode == id;
+                if ui.selectable_label(sel, if ru { r } else { e }).clicked() { app.dock_mode = id.into(); }
+            }
+        });
+        ui.add_space(4.0);
+        theme::slider_row(ui, t("Яркость", "Brightness"), None, &mut app.dock_brightness, 1..=100);
+        theme::slider_row(ui, t("Скорость (больше — медленнее)", "Frame interval"), None, &mut app.dock_period, 1..=10);
+        let (mut c1, mut c2) = (app.dock_colour1, app.dock_colour2);
+        theme::row(ui, t("Цвета", "Colours"), Some(t("Второй — для волны и диагонали.", "Second for wave/diagonal.")), |ui| {
+            ui.color_edit_button_srgb(&mut c2);
+            ui.color_edit_button_srgb(&mut c1);
+        });
+        app.dock_colour1 = c1;
+        app.dock_colour2 = c2;
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if theme::primary(ui, true, t("Применить эффект", "Apply effect")) {
+                match build_effect(app, keep.background) {
+                    Ok(k) => upload(app, k, t("Эффект на доке", "Effect applied")),
+                    Err(e) => app.notify(e, true),
+                }
+            }
+            if theme::button(ui, true, t("Котик", "Cat")) {
+                let mut raw = effects::cat_frames(effects::CAT_LOOP * 4);
+                if app.dock_spark_fix { effects::lift_black(&mut raw, keep.background); }
+                let mut frames = effects::encode_frames(&raw);
+                if app.dock_spark_fix { effects::apply_spark_floor(&mut frames, 32); }
+                let k = DockKeep { mode: dock::MODE_CUSTOM, brightness: 90, period: 3, frames, encode: false, background: keep.background, ..Default::default() };
+                upload(app, k, t("Котик на доке", "Cat on the dock"));
+            }
+            if theme::button(ui, true, t("Выключить свет", "Light off")) {
+                let k = DockKeep { mode: dock::MODE_CLOSE, brightness: 1, period: 3, frames: effects::close_frames(&[]), encode: false, background: keep.background, ..Default::default() };
+                upload(app, k, t("Свет дока выключен", "Dock light off"));
+            }
+        });
+    });
+
+    theme::card(ui, t("Своя картинка или GIF", "Own picture or GIF"), |ui| {
+        theme::hint(ui, t(
+            "Любой PNG, JPG или GIF. Картинка вписывается в треугольник дока: один пиксель на светодиод. У GIF берётся до 200 кадров. Загрузка анимации занимает 10–40 секунд: это сотни пакетов, и каждый док подтверждает.",
+            "Any PNG/JPG/GIF, fitted to the wedge. Up to 200 GIF frames; an animation takes 10–40 s to upload.",
+        ));
+        ui.add_space(6.0);
+        if theme::primary(ui, true, t("Выбрать файл…", "Choose a file…")) {
+            match picture(app.dock_brightness, app.dock_spark_fix, keep.background) {
+                Ok(k) => upload(app, k, t("Картинка на доке", "Picture on the dock")),
+                Err(e) => app.notify(e, true),
+            }
+        }
+    });
+}
+
+fn build_effect(app: &App, bg: u8) -> Result<DockKeep, String> {
+    let mode = dock::mode_from_name(&app.dock_mode).ok_or("unknown mode")?;
+    let colours = vec![
+        (app.dock_colour1[0], app.dock_colour1[1], app.dock_colour1[2]),
+        (app.dock_colour2[0], app.dock_colour2[1], app.dock_colour2[2]),
+    ];
+    let (_, defaults, dir) = dock::mode_defaults(mode);
+    let colours = if defaults.is_empty() { Vec::new() } else { colours };
+    let mut raw = effects::generate(mode, &colours, dir)?;
+    if app.dock_spark_fix && raw.len() > 1 {
+        effects::lift_black(&mut raw, bg);
+    }
+    let mut frames = effects::encode_frames(&raw);
+    if app.dock_spark_fix {
+        effects::apply_spark_floor(&mut frames, 32);
+    }
+    let (lo, hi) = dock::mode_period_range(mode);
+    Ok(DockKeep {
+        mode,
+        brightness: app.dock_brightness.clamp(1, 100),
+        period: app.dock_period.clamp(lo, hi),
+        direction: dir,
+        colours,
+        frames,
+        encode: false,
+        background: bg,
+        enabled: false,
+    })
+}
+
+fn picture(brightness: u8, fix: bool, bg: u8) -> Result<DockKeep, String> {
+    use image::AnimationDecoder;
+    let path = rfd::FileDialog::new()
+        .add_filter("image", &["png", "jpg", "jpeg", "gif", "bmp", "webp"])
+        .pick_file()
+        .ok_or("файл не выбран")?;
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let (w, h) = (flyhub_core::proto::pad::CROP_WIDTH as u32, flyhub_core::proto::pad::CROP_HEIGHT as u32);
+    let fit = |img: image::DynamicImage| -> Result<Vec<(u8, u8, u8)>, String> {
+        // Letterbox into the sampling canvas instead of stretching.
+        let scaled = img.resize(w, h, image::imageops::FilterType::Triangle).to_rgb8();
+        let mut canvas = image::RgbImage::new(w, h);
+        let (ox, oy) = ((w - scaled.width()) / 2, (h - scaled.height()) / 2);
+        image::imageops::overlay(&mut canvas, &scaled, ox as i64, oy as i64);
+        flyhub_core::proto::pad::sample_frame(canvas.as_raw())
+    };
+    let is_gif = path.extension().map(|e| e.eq_ignore_ascii_case("gif")).unwrap_or(false);
+    let mut raw: Vec<Vec<(u8, u8, u8)>> = Vec::new();
+    let mut period = 1u8;
+    if is_gif {
+        let dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+        let frames = dec.into_frames().collect_frames().map_err(|e| e.to_string())?;
+        if let Some(f) = frames.first() {
+            let (n, d) = f.delay().numer_denom_ms();
+            let ms = if d == 0 { 100 } else { n / d };
+            // The dock ticks every 20 ms per period unit.
+            period = ((ms / 20).clamp(1, 10)) as u8;
+        }
+        let step = (frames.len() / 200).max(1);
+        for f in frames.into_iter().step_by(step).take(200) {
+            raw.push(fit(image::DynamicImage::ImageRgba8(f.into_buffer()))?);
+        }
+    } else {
+        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+        raw.push(fit(img)?);
+    }
+    if fix && raw.len() > 1 {
+        effects::lift_black(&mut raw, bg);
+    }
+    let mut frames = effects::encode_frames(&raw);
+    if fix {
+        effects::apply_spark_floor(&mut frames, 32);
+    }
+    Ok(DockKeep { mode: dock::MODE_CUSTOM, brightness: brightness.clamp(1, 100), period, frames, encode: false, background: bg, ..Default::default() })
+}
+
+/// Remember the cat as the dock's picture and turn the keeper on — the same
+/// thing the old flydigi-keepcat service did, for a first start.
+pub fn seed_cat() {
+    let mut raw = effects::cat_frames(effects::CAT_LOOP);
+    effects::lift_black(&mut raw, 10);
+    let mut frames = effects::encode_frames(&raw);
+    effects::apply_spark_floor(&mut frames, 32);
+    let k = DockKeep { enabled: true, mode: dock::MODE_CUSTOM, brightness: 90, period: 3, frames, encode: false, background: 10, ..Default::default() };
+    let _ = crate::save_json("dock-keep.json", &k);
+}

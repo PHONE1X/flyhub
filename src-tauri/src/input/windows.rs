@@ -134,8 +134,9 @@ fn probe(index: u32) -> Result<(), String> {
 }
 
 fn state(index: u32) -> Result<XInputState, String> {
+    let get_state = xinput().ok_or("XInput is not available on this system")?;
     let mut state = XInputState::default();
-    let rc = unsafe { XInputGetState(index, &mut state) };
+    let rc = unsafe { get_state(index, &mut state) };
     if rc == 0 {
         Ok(state)
     } else {
@@ -143,9 +144,33 @@ fn state(index: u32) -> Result<XInputState, String> {
     }
 }
 
-#[link(name = "xinput1_4")]
+// XInput is loaded at runtime rather than linked: `xinput1_4.lib` is not in the
+// import libraries a cross-build has, and loading by name also works on systems
+// where only the older `xinput1_3` is present.
+use std::sync::OnceLock;
+type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+fn xinput() -> Option<GetState> {
+    static FN: OnceLock<Option<GetState>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        for name in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = LoadLibraryW(wide.as_ptr());
+            if !handle.is_null() {
+                let proc = GetProcAddress(handle, b"XInputGetState\0".as_ptr());
+                if !proc.is_null() {
+                    return Some(std::mem::transmute(proc));
+                }
+            }
+        }
+        None
+    })
+}
+
+#[link(name = "kernel32")]
 extern "system" {
-    fn XInputGetState(index: u32, state: *mut XInputState) -> u32;
+    fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
 }
 
 #[cfg(test)]

@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { i18n } from "../lib/i18n.svelte";
 
-  let { notify } = $props<{
-    notify: (t: string, k?: "ok" | "err" | "") => void;
-  }>();
+  let { notify } = $props<{ notify: (t: string, k?: "ok" | "err" | "") => void }>();
+  const t = i18n.t;
 
-  type PadLighting = {
+  type Lighting = {
     brightness: number;
     led_count: number;
     mode: number;
@@ -17,7 +18,7 @@
     frames: [number, number, number][][];
   };
 
-  let lighting = $state<PadLighting | null>(null);
+  let lighting = $state<Lighting | null>(null);
   let error = $state<string | null>(null);
   let busy = $state(false);
   let colour = $state("#3aaef0");
@@ -34,7 +35,7 @@
 
   async function read() {
     try {
-      lighting = await invoke<PadLighting>("padled_get");
+      lighting = await invoke<Lighting>("padled_get");
       error = null;
     } catch (e) {
       error = String(e);
@@ -54,123 +55,94 @@
     }
   }
 
-  let ledCount = $derived(lighting?.led_count ?? 12);
-  let isOff = $derived(
-    lighting
-      ? lighting.brightness === 0 &&
-        lighting.mode === 0 &&
-        lighting.frames.every((f) => f.every((c) => c[0] === 0 && c[1] === 0 && c[2] === 0))
-      : false,
-  );
+  let ledCount = $derived(lighting?.led_count ?? 10);
+  let isOff = $derived(lighting ? lighting.brightness === 0 || lighting.mode === 0 : false);
+
+  onMount(read);
 </script>
 
 <div class="page-head">
   <div>
-    <h1>Pad light</h1>
-    <div class="sub">The ring on the controller, including the low-charge blink</div>
+    <h1>{t("light.title")}</h1>
+    <div class="sub">{t("light.sub")}</div>
   </div>
   {#if lighting}
     <span class="pill" class:ok={isOff} class:err={!isOff}>
-      {isOff ? "completely off" : "lit"}
+      {isOff ? t("light.off") : t("light.lit")}
     </span>
   {/if}
 </div>
 
 <div class="card">
-  <div class="card-title">Turn it off completely</div>
-  <div class="card-hint">
-    One black frame at zero brightness. The pad plays stored frames rather than
-    generating light, so this is the frame that has nothing to show — and with
-    the LED controller given nothing, the red blink at low charge has nothing to
-    blink on either. That is the practical answer: nothing in the SDK, the vendor
-    app or the register space the community has mapped exposes a "no blink"
-    switch, so the ring is silenced instead.
-  </div>
-
+  <div class="card-title">{t("light.turnOff")}</div>
+  <div class="card-hint">{t("light.turnOffHint")}</div>
   <div class="btn-row">
-    <button
-      class="btn primary"
-      disabled={busy}
-      onclick={() => write("Pad light off", () => invoke("padled_off"))}
-    >
-      Turn the light off
+    <button class="btn primary" disabled={busy} onclick={() => write(t("light.offDone"), () => invoke("padled_off"))}>
+      {t("light.turnOff")}
     </button>
-    <button class="btn" disabled={busy} onclick={read}>Read current</button>
+    <button class="btn" disabled={busy} onclick={read}>{t("light.readCurrent")}</button>
   </div>
 </div>
 
 <div class="card">
-  <div class="card-title">What the ring is doing now</div>
+  <div class="card-title">{t("light.now")}</div>
   {#if error}
     <div class="pre">{error}</div>
   {:else if lighting}
     <div class="grid-3">
       <div class="stat">
-        <span class="stat-label">Brightness</span>
+        <span class="stat-label">{t("light.brightness")}</span>
         <span class="stat-value">{lighting.brightness}</span>
       </div>
       <div class="stat">
-        <span class="stat-label">Mode</span>
+        <span class="stat-label">{t("light.mode")}</span>
         <span class="stat-value">{lighting.mode}</span>
       </div>
       <div class="stat">
-        <span class="stat-label">LEDs</span>
+        <span class="stat-label">{t("light.leds")}</span>
         <span class="stat-value">{lighting.led_count}</span>
       </div>
     </div>
     <div class="card-hint" style="margin-top:10px">
-      {lighting.frames.length} stored frame{lighting.frames.length === 1 ? "" : "s"},
-      loop {lighting.loop_start}–{lighting.loop_end}, {lighting.cycle_time} units per
-      frame{lighting.grip_sync ? ", reacts to rumble" : ""}.
+      {t("light.framesNote", lighting.frames.length, lighting.loop_start, lighting.loop_end)}
     </div>
   {:else}
-    <div class="card-hint">Press "Read current" — the pad answers command 167.</div>
+    <div class="card-hint">{t("light.readHint")}</div>
   {/if}
 </div>
 
 <div class="card">
-  <div class="card-title">Colour and brightness</div>
-
+  <div class="card-title">{t("light.colour")}</div>
   <div class="row">
-    <div class="row-label">Colour</div>
+    <div class="row-label">{t("light.colourLabel")}</div>
     <input class="color-input" type="color" bind:value={colour} />
   </div>
-
   <div class="slider-row">
-    <span class="slider-label">Brightness</span>
+    <span class="slider-label">{t("light.brightness")}</span>
     <input type="range" min="1" max="100" bind:value={brightness} />
     <span class="slider-value">{brightness}%</span>
   </div>
-
   <div class="btn-row">
     <button
       class="btn"
       disabled={busy}
       onclick={() =>
-        write("Solid colour", () =>
+        write(t("light.solidDone"), () =>
           invoke("padled_solid", { colour: hexToRgb(colour), brightness, leds: ledCount }))}
     >
-      Solid
+      {t("light.solid")}
     </button>
     <button
       class="btn"
       disabled={busy}
-      onclick={() =>
-        write("Rainbow", () => invoke("padled_rainbow", { brightness, leds: ledCount, frames: 10 }))}
+      onclick={() => write(t("light.rainbowDone"), () => invoke("padled_rainbow", { brightness, leds: ledCount, frames: 10 }))}
     >
-      Rainbow
+      {t("light.rainbow")}
     </button>
   </div>
 </div>
 
 <div class="card">
-  <div class="card-title">A note on the blink</div>
-  <div class="card-hint">
-    If you want the ring lit but the blink gone, that is a different thing and I
-    have not found a way to do it: the blink is drawn by the pad's own LED
-    controller on a low battery, and no command in the vendor SDK, the vendor app
-    or the A0 register space turns it off. Two honest options: light off
-    completely, which silences it, or keep the light on and accept the blink. If
-    you find a firmware setting that disables it, tell me and I will add it.
-  </div>
+  <div class="card-title">{t("light.blinkNote")}</div>
+  <div class="card-hint">{t("light.blinkHint")}</div>
 </div>

@@ -1,0 +1,18 @@
+[package]
+name = "flyhub-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+hidapi = { version = "2", default-features = false, features = ["linux-static-hidraw", "windows-native"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = ["vigem"]
+vigem = ["dep:vigem-client"]
+
+[target.'cfg(windows)'.dependencies]
+vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification"], optional = true }
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation"] }

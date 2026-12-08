@@ -1,15 +1,18 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { i18n } from "../lib/i18n.svelte";
 
   let { notify, padOnline } = $props<{
     notify: (t: string, k?: "ok" | "err" | "") => void;
     padOnline: boolean;
   }>();
+  const t = i18n.t;
 
   type Status = {
     firmware: string;
     battery: number;
     charging: boolean;
+    percent: number;
   };
 
   let status = $state<Status | null>(null);
@@ -30,7 +33,7 @@
     busy = true;
     try {
       await invoke("pad_assert_xinput");
-      notify("Controller kept in XInput mode", "ok");
+      notify(t("pad.keptXinput"), "ok");
       await refresh();
     } catch (e) {
       notify(String(e), "err");
@@ -42,13 +45,20 @@
   async function testRumble() {
     busy = true;
     try {
-      await invoke("pad_rumble_test", {
-        gripL: 120,
-        gripR: 120,
-        trigL: 90,
-        trigR: 90,
-      });
-      notify("Sent a rumble frame to all four motors", "ok");
+      await invoke("pad_rumble_test", { gripL: 120, gripR: 120, trigL: 90, trigR: 90 });
+      notify(t("pad.rumbleSent"), "ok");
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function keepAwake() {
+    busy = true;
+    try {
+      await invoke("pad_sleep_set", { value: 0 });
+      notify(t("pad.awakeSet"), "ok");
     } catch (e) {
       notify(String(e), "err");
     } finally {
@@ -63,70 +73,69 @@
   let batteryText = $derived(
     status
       ? status.charging
-        ? "charging"
-        : `${status.battery}/6`
-      : "—"
+        ? t("pad.charging")
+        : `${status.battery}/6 · ~${status.percent}%`
+      : "—",
   );
 </script>
 
 <div class="page-head">
   <div>
-    <h1>Controller</h1>
-    <div class="sub">
-      Flydigi Vader 5 Pro — identity, mode and a rumble check
-    </div>
+    <h1>{t("pad.title")}</h1>
+    <div class="sub">{t("pad.sub")}</div>
   </div>
   <span class="pill" class:ok={padOnline} class:err={!padOnline}>
-    {padOnline ? "connected" : "not found"}
+    {padOnline ? t("common.connected") : t("common.notFound")}
   </span>
 </div>
 
 <div class="grid-3">
   <div class="stat">
-    <span class="stat-label">Firmware</span>
+    <span class="stat-label">{t("pad.firmware")}</span>
     <span class="stat-value">{status?.firmware || "—"}</span>
   </div>
   <div class="stat">
-    <span class="stat-label">Battery</span>
+    <span class="stat-label">{t("pad.battery")}</span>
     <span class="stat-value">{batteryText}</span>
   </div>
   <div class="stat">
-    <span class="stat-label">Triggers</span>
-    <span class="stat-value">2 motors</span>
+    <span class="stat-label">{t("pad.triggers")}</span>
+    <span class="stat-value">{t("pad.motorsCount")}</span>
   </div>
 </div>
 
 <div class="card" style="margin-top:14px">
-  <div class="card-title">Input mode</div>
-  <div class="card-hint">
-    The controller has to stay in XInput mode, otherwise Steam or reWASD takes
-    the buttons first and the system sees nothing. FlyHub asserts the mode when
-    the controller connects; press the button if something else took it over.
-  </div>
+  <div class="card-title">{t("pad.inputMode")}</div>
+  <div class="card-hint">{t("pad.inputModeHint")}</div>
   <div class="btn-row">
     <button class="btn primary" disabled={busy || !padOnline} onclick={assertXinput}>
-      Keep in XInput mode
+      {t("pad.keepXinput")}
     </button>
-    <button class="btn" disabled={busy} onclick={refresh}>Refresh</button>
+    <button class="btn" disabled={busy} onclick={refresh}>{t("common.refresh")}</button>
     <button class="btn" disabled={busy || !padOnline} onclick={testRumble}>
-      Test rumble
+      {t("pad.testRumble")}
     </button>
   </div>
 </div>
 
 <div class="card">
-  <div class="card-title">What the four motors are</div>
-  <div class="card-hint">
-    Two motors sit in the grips — the heavy one on the left, the light one on the
-    right, and those are the only two a game can address through XInput. Two more
-    sit in the triggers and are normally silent. The Triggers page makes them
-    follow the grips, shaped by how far the trigger is pulled.
+  <div class="card-title">{t("pad.sleep")}</div>
+  <div class="card-hint">{t("pad.sleepHint")}</div>
+  <div class="btn-row">
+    <button class="btn" disabled={busy || !padOnline} onclick={keepAwake}>
+      {t("pad.keepAwake")}
+    </button>
   </div>
+</div>
+
+<div class="card">
+  <div class="card-title">{t("pad.motors")}</div>
+  <div class="card-hint">{t("pad.motorsHint")}</div>
 </div>
 
 {#if error}
   <div class="card">
-    <div class="card-title">Last error</div>
+    <div class="card-title">{t("common.lastError")}</div>
     <div class="pre">{error}</div>
   </div>
 {/if}

@@ -1,0 +1,469 @@
+//! The engine: how a game's rumble becomes four motors.
+//!
+//! The same writer loop runs on both platforms. What differs is where the two
+//! grip levels and the two trigger depths come from:
+//!
+//! * Linux — a kprobe on `xpad_play_effect` (root daemon) and the pad's evdev
+//!   node for the depths.
+//! * Windows — a virtual X360 pad through ViGEmBus, whose rumble callback is the
+//!   game's request; the physical pad is hidden with HidHide.
+//!
+//! The shaping itself — [`TriggerSettings`] — is identical, so a preset that
+//! feels right on one OS means the same on the other.
+
+pub mod daemon;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(windows)]
+pub mod windows;
+
+#[cfg(all(windows, feature = "vigem"))]
+pub mod windows_vigem;
+
+use crate::proto::pad::rumble_frame;
+use crate::proto::triggers::{Detent, Frame, TriggerSettings};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Minimum gap between frames: about 60 a second, which is what the eye reads
+/// as continuous.
+pub const MIN_GAP: Duration = Duration::from_millis(16);
+/// A click is its own frame and must not wait behind a normal one.
+pub const CLICK_GAP: Duration = Duration::from_millis(6);
+/// Re-send a non-zero frame this often, because the pad stops a motor that has
+/// not been refreshed.
+pub const REFRESH: Duration = Duration::from_millis(250);
+/// After this long without a game event everything goes quiet.
+/// Safety net only. A game sends "start, N ms" once and the kernel sends the
+/// stop when N runs out, so a level is held until the next event. The old
+/// 400 ms here cut long rumbles short and zeroed the *grip* motors too — that
+/// was the "rumble feels weak" bug.
+pub const SILENCE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Default)]
+pub struct Levels {
+    pub grip_l: u8,
+    pub grip_r: u8,
+    pub at: Option<Instant>,
+}
+
+impl Levels {
+    /// `strong` is the heavy motor (left grip), `weak` the light one (right),
+    /// exactly as `ff_effect` and XInput name them.
+    pub fn set(&mut self, strong: u8, weak: u8) {
+        self.grip_l = strong;
+        self.grip_r = weak;
+        self.at = Some(Instant::now());
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Stats {
+    /// The last frame sent: grip L, grip R, trigger L, trigger R.
+    pub last_frame: [u8; 4],
+    /// Trigger depths as the engine last read them, 0..255.
+    pub pos: [u8; 2],
+    pub frames: u64,
+    pub events: u64,
+    pub source: String,
+    pub source_ok: bool,
+    pub last_error: Option<String>,
+}
+
+/// State shared by the source (probe or virtual pad), the writer and the GUI.
+pub struct Shared {
+    pub levels: Mutex<Levels>,
+    pub pos: Mutex<[u8; 2]>,
+    pub triggers_ok: AtomicBool,
+    pub settings: Mutex<TriggerSettings>,
+    pub enabled: AtomicBool,
+    pub stats: Mutex<Stats>,
+    /// A test in progress: until when, the level to pretend the game sent, and
+    /// whether to pretend the triggers are being pulled.
+    pub test: Mutex<Option<(Instant, u8, bool)>>,
+    /// When that test began, so the pretend pull can ramp.
+    pub test_start: Mutex<Instant>,
+    /// Latest levels from the game's sound and when they came.
+    pub audio: Mutex<(u8, u8, Instant)>,
+}
+
+impl Shared {
+    pub fn new(settings: TriggerSettings) -> Arc<Self> {
+        Arc::new(Self {
+            levels: Mutex::new(Levels::default()),
+            pos: Mutex::new([0, 0]),
+            triggers_ok: AtomicBool::new(false),
+            settings: Mutex::new(settings),
+            enabled: AtomicBool::new(true),
+            stats: Mutex::new(Stats::default()),
+            test: Mutex::new(None),
+            test_start: Mutex::new(Instant::now()),
+            audio: Mutex::new((0, 0, Instant::now())),
+        })
+    }
+}
+
+/// Builds frames from the shared state; keeps the per-side timers so the detent
+/// and the accent survive between iterations.
+pub struct Composer {
+    detent: Detent,
+    accent_until: Option<Instant>,
+    click_until: [Option<Instant>; 2],
+    last_level: u8,
+    last_level_at: Instant,
+    // Auto mode: a slow average of each motor, the impulse above it, and when
+    // the last frame was composed.
+    slow: [f32; 2],
+    kick: [f32; 2],
+    last_tick: Instant,
+    game_peak: f32,
+    phase: [f32; 2],
+    smooth: [f32; 2],
+}
+
+impl Composer {
+    pub fn new() -> Self {
+        Self {
+            detent: Detent::new(),
+            accent_until: None,
+            click_until: [None, None],
+            last_level: 0,
+            last_level_at: Instant::now(),
+            slow: [0.0; 2],
+            kick: [0.0; 2],
+            last_tick: Instant::now(),
+            game_peak: 40.0,
+            phase: [0.0, 0.25],
+            smooth: [0.0; 2],
+        }
+    }
+
+    /// Auto: the grips keep the game's rumble as it is; the triggers get what
+    /// changes in it. A steady drone (engine, rain) reaches them only faintly,
+    /// a shot or a hit arrives as a sharp kick that fades in ~90 ms. The left
+    /// trigger leans on the heavy motor, the right on the fast one, and both
+    /// open up as the trigger is pulled — a finger on the trigger feels the gun.
+    fn auto_frame(&mut self, s: &TriggerSettings, gl: u8, gr: u8, pos: [u8; 2], now: Instant) -> Frame {
+        let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.0, 0.05);
+        self.last_tick = now;
+        let g = [gl as f32, gr as f32];
+        let follow = 1.0 - (-dt / 0.35).exp();
+        let fade = (-dt / 0.09).exp();
+        for i in 0..2 {
+            // Pulse rate: 7 Hz for a faint hum, up to 16 Hz for full rumble.
+            let rate = 7.0 + 9.0 * (self.slow[i] / 255.0).clamp(0.0, 1.0);
+            self.phase[i] = (self.phase[i] + dt * rate).fract();
+            self.slow[i] += (g[i] - self.slow[i]) * follow;
+            let rise = (g[i] - self.slow[i]).max(0.0);
+            self.kick[i] = (self.kick[i] * fade).max(rise * 1.6);
+        }
+        let k = s.auto_strength.clamp(0.2, 2.0);
+        let mut out = [0.0f32; 2];
+        for i in 0..2 {
+            let o = 1 - i;
+            // The grips carry the game's rumble as is; the triggers get a
+            // texture of it — a pulse whose rate rises with the sustained level
+            // (a long attack flutters, a heavy one hammers) — plus the sharp
+            // kicks of anything new. Felt together, not a copy of each other.
+            let sustained = self.slow[i].max(0.6 * self.slow[o]);
+            let body = 0.55 * g[i].max(0.6 * g[o]);
+            // A shallow wave, not on/off: a deep swing rattles the trigger.
+            let pulse = 0.8 + 0.2 * (2.0 * std::f32::consts::PI * self.phase[i]).sin();
+            let impulse = 0.6 * self.kick[i].max(0.7 * self.kick[o]);
+            let p = (pos[i] as f32 / 170.0).clamp(0.0, 1.0);
+            // A released trigger stays silent (it rattles in the hand otherwise).
+            let depth = if !s.adaptive {
+                if s.only_pressed && pos[i] < s.rest { 0.0 } else { 1.0 }
+            } else if pos[i] < s.rest {
+                0.0
+            } else {
+                0.3 + 0.7 * p * p * (3.0 - 2.0 * p)
+            };
+            let _ = sustained;
+            let raw = (body * pulse + impulse) * depth * k;
+            // The motors do not move below ~60; lift anything real above it.
+            let cap = (s.trig_max as f32).max(60.0);
+            let target = if raw < 6.0 || depth == 0.0 { 0.0 } else { (55.0 + raw * 0.5).min(cap) };
+            // Ease in and out: on/off swings are what rattle the trigger.
+            // Rise over ~35 ms, fall over ~120 ms.
+            let tau = if target > self.smooth[i] { 0.035 } else { 0.120 };
+            self.smooth[i] += (target - self.smooth[i]) * (1.0 - (-dt / tau).exp());
+            if self.smooth[i] < 45.0 && target == 0.0 {
+                self.smooth[i] = 0.0;
+            }
+            out[i] = self.smooth[i];
+        }
+        Frame { grip_l: gl, grip_r: gr, trig_l: out[0] as u8, trig_r: out[1] as u8 }
+    }
+
+    pub fn compose(&mut self, shared: &Shared, now: Instant) -> Frame {
+        let settings = shared.settings.lock().unwrap().clone();
+        let (mut gl, mut gr, mut at) = {
+            let l = shared.levels.lock().unwrap();
+            (l.grip_l, l.grip_r, l.at)
+        };
+        let mut pos = *shared.pos.lock().unwrap();
+        // Games under Proton often send a few percent of the motor range; in
+        // auto mode lift the game's own rumble to a usable level, judged
+        // against what this game has sent lately.
+        if settings.auto {
+            let raw = gl.max(gr) as f32;
+            self.game_peak = (self.game_peak * 0.9995).max(raw).max(40.0);
+            let gain = (190.0 / self.game_peak).clamp(1.0, 4.0);
+            gl = ((gl as f32) * gain).min(255.0) as u8;
+            gr = ((gr as f32) * gain).min(255.0) as u8;
+        }
+        if settings.audio {
+            let (a_s, a_w, a_at) = *shared.audio.lock().unwrap();
+            if now.duration_since(a_at) < Duration::from_millis(150) && (a_s > 0 || a_w > 0) {
+                gl = gl.max(a_s);
+                gr = gr.max(a_w);
+                at = Some(now);
+            }
+        }
+        // A test goes through the same composition as a game, so what you feel
+        // is what the settings do — not a raw motor poke that ignores them.
+        let test = *shared.test.lock().unwrap();
+        if let Some((until, level, pull)) = test {
+            if now < until {
+                gl = level;
+                gr = level;
+                at = Some(now);
+                if pull {
+                    // Ramp the pretend pull from rest to full so the detent and
+                    // the depth shaping both happen, instead of a jump to 255
+                    // the rising-edge detector never sees.
+                    let (start, _) = shared
+                        .test_start
+                        .lock()
+                        .map(|t| (*t, ()))
+                        .unwrap_or((now, ()));
+                    let k = now.duration_since(start).as_secs_f32() / 0.45;
+                    pos = [(6.0 + 249.0 * k.min(1.0)) as u8, (6.0 + 249.0 * k.min(1.0)) as u8];
+                }
+            } else {
+                *shared.test.lock().unwrap() = None;
+            }
+        }
+        let game_active = gl.max(gr) > 0 && at.map(|t| now.duration_since(t) <= SILENCE).unwrap_or(false);
+
+        // A click is a frame of its own. It beats whatever the game is doing:
+        // a detent you cannot feel is not a detent. Held for click_hold_ms so a
+        // following frame with a lower level cannot cancel it.
+        for side in 0..2 {
+            let click_at = if settings.auto && !settings.adaptive { 0 } else { settings.click_at };
+            if self.detent.update(side, pos[side], click_at, game_active || settings.click_always) {
+                self.click_until[side] =
+                    Some(now + Duration::from_millis(settings.click_hold_ms.max(settings.click_ms) as u64));
+            }
+        }
+        let clicking = [
+            self.click_until[0].map(|t| now < t).unwrap_or(false),
+            self.click_until[1].map(|t| now < t).unwrap_or(false),
+        ];
+        if shared.enabled.load(Ordering::Relaxed) && settings.enabled && (clicking[0] || clicking[1]) {
+            let lvl = |c: bool| if c { settings.click_level } else { 0 };
+            return Frame {
+                grip_l: gl,
+                grip_r: gr,
+                trig_l: lvl(clicking[0]),
+                trig_r: lvl(clicking[1]),
+            };
+        }
+
+        let auto_on = settings.auto && settings.enabled && shared.enabled.load(Ordering::Relaxed);
+        if !game_active {
+            // Let the triggers ease out instead of cutting to zero: a hard stop
+            // is the rattle.
+            if auto_on && (self.smooth[0] > 0.0 || self.smooth[1] > 0.0) {
+                let f = self.auto_frame(&settings, 0, 0, pos, now);
+                return Frame { grip_l: 0, grip_r: 0, ..f };
+            }
+            self.last_tick = now;
+            return Frame::default();
+        }
+        if auto_on {
+            return self.auto_frame(&settings, gl, gr, pos, now);
+        }
+
+        let level = gl.max(gr);
+        if level.saturating_sub(self.last_level) >= settings.accent_jump
+            && now.duration_since(self.last_level_at) < Duration::from_millis(70)
+        {
+            self.accent_until = Some(now + Duration::from_millis(settings.accent_ms as u64));
+        }
+        if level >= self.last_level || now.duration_since(self.last_level_at) > Duration::from_millis(70) {
+            self.last_level = level;
+            self.last_level_at = now;
+        }
+
+        let accent = self.accent_until.map(|t| now < t).unwrap_or(false);
+        if shared.enabled.load(Ordering::Relaxed) {
+            // Clicks were already handled above and returned; by here the
+            // triggers are shaped only by the pull.
+            settings.frame(gl, gr, pos, accent, [false, false])
+        } else {
+            Frame { grip_l: gl, grip_r: gr, trig_l: 0, trig_r: 0 }
+        }
+    }
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Writes frames through `send` until `stop` is set. Platform-free on purpose,
+/// so this loop is what the tests exercise and what both daemons use.
+pub fn writer_loop<F>(shared: Arc<Shared>, stop: Arc<AtomicBool>, mut send: F)
+where
+    F: FnMut(&[u8]) -> Result<(), String>,
+{
+    let mut composer = Composer::new();
+    let mut last: Option<Frame> = None;
+    let mut last_sent = Instant::now() - REFRESH;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        // Factory mode: FlyHub leaves the pad alone so its own firmware drives
+        // the triggers. One zero frame stops anything we started, then silence.
+        let stock = !shared.settings.lock().unwrap().enabled;
+        if stock {
+            if last.map(|l| l.trig_l != 0 || l.trig_r != 0).unwrap_or(false) {
+                let _ = send(&rumble_frame(0, 0, 0, 0));
+                last = Some(Frame::default());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        let frame = composer.compose(&shared, now);
+        let changed = last.map(|l| l != frame).unwrap_or(true);
+        let refresh_due =
+            (frame.trig_l != 0 || frame.trig_r != 0) && now.duration_since(last_sent) > REFRESH;
+        let gap = if frame.trig_l >= 200 || frame.trig_r >= 200 { CLICK_GAP } else { MIN_GAP };
+        if (changed || refresh_due) && now.duration_since(last_sent) >= gap {
+            match send(&rumble_frame(frame.grip_l, frame.grip_r, frame.trig_l, frame.trig_r)) {
+                Ok(()) => {
+                    last = Some(frame);
+                    last_sent = now;
+                    let mut st = shared.stats.lock().unwrap();
+                    st.frames += 1;
+                    st.last_frame = [frame.grip_l, frame.grip_r, frame.trig_l, frame.trig_r];
+                }
+                Err(e) => {
+                    shared.stats.lock().unwrap().last_error = Some(e);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn auto_kicks_on_hits_and_calms_on_drone() {
+        let s = crate::proto::triggers::TriggerSettings::default();
+        let mut c = super::Composer::new();
+        let t0 = std::time::Instant::now();
+        let mut t = t0;
+        // one second of steady drone at 180, trigger fully pulled
+        let mut last = super::Frame::default();
+        for _ in 0..250 {
+            t += std::time::Duration::from_millis(4);
+            last = c.auto_frame(&s, 180, 180, [255, 255], t);
+        }
+        let drone = last.trig_r;
+        // a hit: jump to 255
+        let mut hit = 0;
+        for _ in 0..10 {
+            t += std::time::Duration::from_millis(4);
+            hit = hit.max(c.auto_frame(&s, 255, 255, [255, 255], t).trig_r);
+        }
+        assert!(hit as u32 > drone as u32 + 10, "hit {hit} vs drone {drone}");
+        // pseudo-adaptive off: a released trigger still follows the game
+        assert!(c.auto_frame(&s, 255, 255, [0, 0], t).trig_r > 0);
+        // pseudo-adaptive on: released is silent
+        let mut a = s.clone();
+        a.adaptive = true;
+        let mut last = 255;
+        for _ in 0..60 {
+            t += std::time::Duration::from_millis(4);
+            last = c.auto_frame(&a, 255, 255, [0, 0], t).trig_r;
+        }
+        assert_eq!(last, 0, "fades out once released");
+    }
+
+    use super::*;
+
+    fn shared_with(gl: u8, gr: u8, pos: [u8; 2]) -> Arc<Shared> {
+        let s = Shared::new(TriggerSettings::default());
+        s.levels.lock().unwrap().set(gl, gr);
+        *s.pos.lock().unwrap() = pos;
+        s
+    }
+
+    #[test]
+    fn released_triggers_get_nothing() {
+        let s = shared_with(200, 180, [0, 0]);
+        s.settings.lock().unwrap().adaptive = true;
+        let mut c = Composer::new();
+        let now = Instant::now();
+        {
+            s.levels.lock().unwrap().at = Some(now);
+        }
+        let f = c.compose(&s, now);
+        assert_eq!(f.grip_l, 200);
+        assert_eq!(f.trig_l, 0);
+        assert_eq!(f.trig_r, 0);
+    }
+
+    #[test]
+    fn pulled_triggers_get_the_level() {
+        let s = shared_with(220, 220, [200, 200]);
+        let mut c = Composer::new();
+        let now = Instant::now();
+        {
+            s.levels.lock().unwrap().at = Some(now);
+        }
+        // The output eases in, so look after 60 ms of frames.
+        let mut f = c.compose(&s, now);
+        for i in 1..=15 {
+            let t = now + Duration::from_millis(4 * i);
+            s.levels.lock().unwrap().at = Some(t);
+            f = c.compose(&s, t);
+        }
+        assert!(f.trig_l > 100, "left trigger {}", f.trig_l);
+        assert!(f.trig_r > 100, "right trigger {}", f.trig_r);
+    }
+
+    #[test]
+    fn a_long_rumble_is_held_and_a_stop_ends_it() {
+        // A game sends one "start" for a long effect; it must not fade at 0.4 s.
+        let s = Shared::new(TriggerSettings::default());
+        s.levels.lock().unwrap().set(255, 255);
+        s.levels.lock().unwrap().at = Some(Instant::now() - Duration::from_secs(5));
+        let mut c = Composer::new();
+        assert_eq!(c.compose(&s, Instant::now()).grip_l, 255);
+        // The kernel's stop event sets zero, and that ends it.
+        s.levels.lock().unwrap().set(0, 0);
+        assert_eq!(c.compose(&s, Instant::now()).grip_l, 0);
+    }
+
+    #[test]
+    fn frame_bytes_are_the_documented_packet() {
+        let f = rumble_frame(0xC0, 0x80, 0x20, 0x10);
+        // report id, magic, command, length, four levels, checksum
+        // The vendor node takes a leading zero, not the Apex 5's 0x03; with 0x03 the
+        // pad accepts the write and does nothing, which is the bug this pins.
+        assert_eq!(&f[..5], &[0x00, 0x5A, 0xA5, 0x12, 0x06]);
+        assert_eq!(&f[5..9], &[0xC0, 0x80, 0x20, 0x10]);
+        let sum: u8 = f[3..9].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        assert_eq!(f[9], sum);
+        assert_eq!(f.len(), 33, "the pad takes a 33-byte report on hidraw");
+        assert!(f[10..].iter().all(|b| *b == 0), "padding must stay zero");
+    }
+}

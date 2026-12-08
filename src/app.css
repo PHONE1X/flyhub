@@ -486,3 +486,21 @@ input[type="range"]::-webkit-slider-thumb {
   flex-wrap: wrap;
   margin-top: 8px;
 }
+
+.lang-toggle {
+  margin-top: 8px;
+  align-self: flex-start;
+  padding: 3px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg-3);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+}
+
+.lang-toggle:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
