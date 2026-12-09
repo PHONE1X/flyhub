@@ -260,7 +260,44 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
             music.colour = c;
         });
         theme::slider_row(ui, t("Чувствительность", "Sensitivity"), Some(t("Левее — вспышки чаще, правее — только сильные удары.", "Lower flashes more often.")), &mut music.sensitivity, 0.3..=2.5);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(t("Стиль", "Style")).color(theme::TXT2));
+            for (id, name) in [("level", t("Уровень", "Level")), ("wave", t("Волна", "Wave")), ("flash", t("Вспышка", "Flash"))] {
+                if ui.selectable_label(music.style == id, format!("  {name}  ")).clicked() {
+                    music.style = id.to_string();
+                }
+            }
+        });
         theme::slider_row(ui, t("Яркость вспышки", "Flash brightness"), None, &mut music.brightness, 20..=100);
+        // A live preview of the wedge: the same maths the dock gets, drawn with
+        // the app's own palette so the look can be judged without the hardware.
+        ui.add_space(4.0);
+        let preview_level = if music.enabled && app.dock_online {
+            // The service animates the hardware; in the window show the shape at
+            // the current colour so the look is clear.
+            0.55
+        } else {
+            0.55
+        };
+        let frame = crate::dockmusic::preview_frame(&music.style, preview_level, music.colour);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 150.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 6.0, theme::INK0);
+        let rows = flyhub_core::proto::pad::ROW_LENGTHS;
+        let pitch = (rect.width() - 20.0) / 16.0;
+        let mut index = 0usize;
+        for (r, len) in rows.iter().enumerate() {
+            let w = *len as f32 * pitch;
+            let left = rect.center().x - w / 2.0;
+            let y = rect.top() + 8.0 + r as f32 * ((rect.height() - 16.0) / 16.0);
+            for c in 0..*len {
+                let (cr, cg, cb) = frame[index];
+                index += 1;
+                let centre = egui::pos2(left + c as f32 * pitch + pitch / 2.0, y + pitch * 0.35);
+                painter.circle_filled(centre, pitch * 0.30, egui::Color32::from_rgb(cr, cg, cb));
+            }
+        }
+        theme::hint(ui, t("Так выглядит клин: снизу заполняется по басу, сверху картинка остаётся.", "The wedge: fills from the bottom with the bass; the picture stays above."));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(t("Проверить:", "Try:")).color(theme::TXT3));

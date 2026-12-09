@@ -27,11 +27,13 @@ pub struct MusicCfg {
     pub brightness: u8,
     /// Keep the picture animating between beats when it is an animation.
     pub keep_frames: bool,
+    /// "level" — a rising meter over the picture; "flash" — the whole panel.
+    pub style: String,
 }
 
 impl Default for MusicCfg {
     fn default() -> Self {
-        Self { enabled: false, sensitivity: 1.0, colour: [200, 240, 74], brightness: 100, keep_frames: true }
+        Self { enabled: false, sensitivity: 1.0, colour: [200, 240, 74], brightness: 100, keep_frames: true, style: "wave".into() }
     }
 }
 
@@ -96,7 +98,65 @@ fn resolve_target(name: &str) -> String {
     name.to_string()
 }
 
-/// A frame of the picture, brightened, with the flash colour added.
+/// The dock is a wedge: sixteen rows, 14 LEDs at the top down to 3 at the
+/// bottom. A level meter therefore reads as a rising glow from the narrow end,
+/// and the picture above it stays visible — unlike a whole-panel flash, which
+/// just washes it out.
+fn level_frame(base: &[(u8, u8, u8)], tint: [u8; 3], level: f32, edge: f32, lift: u8) -> Vec<(u8, u8, u8)> {
+    let rows = &flyhub_core::proto::pad::ROW_LENGTHS;
+    let fill = level.clamp(0.0, 1.0) * rows.len() as f32;
+    let mut out = Vec::with_capacity(base.len());
+    let mut index = 0usize;
+    for r in 0..rows.len() {
+        // 0 at the bottom row, growing upwards.
+        let d = (rows.len() - 1 - r) as f32;
+        // Each row lights fully, with the row under the edge softened.
+        let k = (fill - d).clamp(0.0, 1.0);
+        let k = k * k * (3.0 - 2.0 * k);
+        // A brighter cap right at the edge of the fill.
+        let cap = if edge > 0.0 && (fill - d).abs() < 0.75 { edge.clamp(0.0, 1.0) } else { 0.0 };
+        for _ in 0..rows[r] {
+            let (br, bg, bb) = base[index];
+            index += 1;
+            let mix = |b: u8, t: u8| -> u8 {
+                let v = b as f32 * (1.0 - k) + t as f32 * k;
+                let v = v + t as f32 * cap * 0.55;
+                (v.min(255.0) as u8).max(lift)
+            };
+            out.push((mix(br, tint[0]), mix(bg, tint[1]), mix(bb, tint[2])));
+        }
+    }
+    out
+}
+
+/// A band of light travelling up the wedge: reads as a wave running through the
+/// shape on every beat, which suits a wedge far better than a flat wash.
+fn wave_frame(base: &[(u8, u8, u8)], tint: [u8; 3], phase: f32, level: f32, lift: u8) -> Vec<(u8, u8, u8)> {
+    let rows = &flyhub_core::proto::pad::ROW_LENGTHS;
+    let pos = (phase.fract() * (rows.len() as f32 + 4.0)) - 2.0;
+    let width = 2.2;
+    let mut out = Vec::with_capacity(base.len());
+    let mut index = 0usize;
+    for r in 0..rows.len() {
+        // Bottom row is last; the wave travels from the bottom up.
+        let d = (rows.len() - 1 - r) as f32;
+        let dist = (d - pos).abs();
+        let band = (-(dist * dist) / (2.0 * width * width)).exp();
+        let k = (band * (0.45 + 0.55 * level)).clamp(0.0, 1.0);
+        for _ in 0..rows[r] {
+            let (br, bg, bb) = base[index];
+            index += 1;
+            let mix = |b: u8, t: u8| -> u8 {
+                let v = b as f32 * (1.0 - k) + t as f32 * k;
+                (v.min(255.0) as u8).max(lift)
+            };
+            out.push((mix(br, tint[0]), mix(bg, tint[1]), mix(bb, tint[2])));
+        }
+    }
+    out
+}
+
+/// The old whole-panel flash, kept as a style.
 fn flash_frame(base: &[(u8, u8, u8)], tint: [u8; 3], amount: f32, lift: u8) -> Vec<(u8, u8, u8)> {
     let a = amount.clamp(0.0, 1.0);
     base.iter()
@@ -255,27 +315,76 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
     let base = frames[0].clone();
     let lift = keep.background.max(8);
 
-    // Writes take ~125 ms each and must not stall the audio analysis: a beat
-    // tells the writer thread, which does flash -> pause -> picture.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<f32>(1);
+    // One write costs ~125 ms, so the light is drawn at that pace by its own
+    // thread. The audio thread only publishes a level; writing on every beat
+    // meant three writes per beat and a light that lagged the music.
+    let level = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0f32.to_bits()));
+    let beat_pulse = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0f32.to_bits()));
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    // Bumped on every beat: the wave starts again from the narrow end.
+    let beat_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let level_w = level.clone();
+    let pulse_w = beat_pulse.clone();
+    let running_w = running.clone();
+    let beat_seq_w = beat_seq.clone();
     let base_for_writer = frames.clone();
     let brightness = cfg.brightness.max(20);
     let keep_brightness = keep.brightness.max(20);
     let tint = cfg.colour;
+    let style = cfg.style.clone();
     let writer = std::thread::spawn(move || {
         let mut dock = Dock { handle: None };
         let mut next = 0usize;
-        while let Ok(strength) = rx.recv() {
+        let mut last_written = Instant::now() - Duration::from_secs(1);
+        let mut quiet_since: Option<Instant> = None;
+        let mut phase = 0.0f32;
+        let mut seen_beat = beat_seq_w.load(std::sync::atomic::Ordering::Relaxed);
+        while running_w.load(std::sync::atomic::Ordering::Relaxed) {
+            let l = f32::from_bits(level_w.load(std::sync::atomic::Ordering::Relaxed));
+            let p = f32::from_bits(pulse_w.load(std::sync::atomic::Ordering::Relaxed));
             let under = &base_for_writer[next % base_for_writer.len()];
-            next += 1;
-            let a = dock.write(&flash_frame(under, tint, strength, lift), brightness);
-            std::thread::sleep(Duration::from_millis(90));
-            let b = dock.write(under, keep_brightness);
-            if std::env::var_os("FLYHUB_MUSIC_TRACE").is_some() {
-                if let (Err(e), _) | (_, Err(e)) = (a, b) {
-                    eprintln!("[flyhub-music] write failed: {e}");
+            let frame = match style.as_str() {
+                "flash" => flash_frame(under, tint, p.max(l), lift),
+                "wave" => wave_frame(under, tint, phase, l, lift),
+                _ => level_frame(under, tint, l, 0.0, lift),
+            };
+            let showing = if style == "flash" { p > 0.02 || l > 0.02 } else { l > 0.02 };
+            if showing {
+                quiet_since = None;
+                if last_written.elapsed() >= Duration::from_millis(120) {
+                    // The wave is restarted by each beat and advances one step
+                    // per written frame, so it can never outrun the dock.
+                    let b = beat_seq_w.load(std::sync::atomic::Ordering::Relaxed);
+                    if b != seen_beat {
+                        seen_beat = b;
+                        phase = 0.0;
+                    } else {
+                        phase += 0.22;
+                    }
+                    let showed = dock.write(&frame, brightness);
+                    if let Err(e) = &showed {
+                        eprintln!("[flyhub-music] write: {e}");
+                    }
+                    if showed.is_ok() {
+                        next += 1;
+                        if std::env::var_os("FLYHUB_MUSIC_TRACE").is_some() {
+                            eprintln!("[flyhub-music] frame {next} level {l:.2}");
+                        }
+                    }
+                    last_written = Instant::now();
+                }
+            } else {
+                // Quiet: show the picture once, then wait for sound again. The
+                // thread stays alive — music usually starts after it does.
+                let q = *quiet_since.get_or_insert_with(Instant::now);
+                if q.elapsed() > Duration::from_millis(400) && next > 0 {
+                    let _ = dock.write(&base_for_writer[(next - 1) % base_for_writer.len()], keep_brightness);
+                    next = 0;
+                    last_written = Instant::now();
                 }
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
         let _ = dock.write(&base_for_writer[next % base_for_writer.len()], keep_brightness);
     });
@@ -285,10 +394,13 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
     let mut last_beat = Instant::now() - Duration::from_secs(1);
     let mut last_cfg_check = Instant::now();
     let mut buf = [0u8; CHUNK * 2];
+    let mut smooth_level = 0.0f32;
+    let mut pulse = 0.0f32;
+    let mut peak = 0.02f32;
 
     loop {
         if out.read_exact(&mut buf).is_err() {
-            drop(tx);
+            running.store(false, std::sync::atomic::Ordering::Relaxed);
             let _ = writer.join();
             return Err("audio stream ended".into());
         }
@@ -296,32 +408,55 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
             last_cfg_check = Instant::now();
             if !load().enabled {
                 let _ = child.kill();
-                drop(tx);
+                running.store(false, std::sync::atomic::Ordering::Relaxed);
                 let _ = writer.join();
                 return Ok(());
             }
         }
 
         let mut low = 0.0f32;
+        let mut full = 0.0f32;
         for i in 0..CHUNK {
             let x = i16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]) as f32 / 32768.0;
             let l = lp.run(x);
             low += l * l;
+            full += x * x;
         }
         let low = (low / CHUNK as f32).sqrt();
+        let full = (full / CHUNK as f32).sqrt();
+
+        // Level: normalised against the loudest thing heard lately, so a quiet
+        // track still fills the meter and a loud one does not slam it shut.
+        peak = (peak * 0.99985).max(low).max(0.01);
+        let target = (low / (peak * 1.05)).clamp(0.0, 1.0);
+        let up = target > smooth_level;
+        smooth_level += (target - smooth_level) * if up { 0.7 } else { 0.09 };
+        pulse = (pulse * 0.90).max(if full > 0.02 { smooth_level } else { 0.0 });
 
         let now = Instant::now();
         if let Some(strength) = beat.push(low) {
             if now.duration_since(last_beat) > Duration::from_millis(170) {
                 last_beat = now;
+                pulse = pulse.max(strength);
+                beat_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if std::env::var_os("FLYHUB_MUSIC_TRACE").is_some() {
-                    eprintln!("[flyhub-music] beat: {strength:.2}");
+                    eprintln!("[flyhub-music] beat {strength:.2} level {smooth_level:.2}");
                 }
-                // A full channel means the previous flash is still being
-                // written; dropping the beat is right, the dock is behind.
-                let _ = tx.try_send(strength);
             }
         }
+        level.store(smooth_level.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        beat_pulse.store(pulse.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A small wedge preview of what the dock shows at this level — the same maths
+/// as `level_frame`, so the window can show the look without the hardware.
+pub fn preview_frame(style: &str, level: f32, tint: [u8; 3]) -> Vec<(u8, u8, u8)> {
+    let base = vec![(26u8, 26u8, 24u8); 162];
+    match style {
+        "flash" => flash_frame(&base, tint, level, 6),
+        "wave" => wave_frame(&base, tint, 0.45, level, 6),
+        _ => level_frame(&base, tint, level, 0.0, 6),
     }
 }
 
