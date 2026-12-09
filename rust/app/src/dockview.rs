@@ -57,6 +57,57 @@ fn reread_dock(app: &mut App) {
     app.dock_retry = std::time::Instant::now() - Duration::from_secs(60);
 }
 
+/// Measure what the dock really takes: a solid config, one full 162-LED frame,
+/// and then put the remembered picture back. Used to decide what a music mode
+/// can afford.
+pub fn bench() {
+    let d = match dock::DockHandle::open() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("dock: {e}");
+            return;
+        }
+    };
+    for i in 0..3 {
+        let t = std::time::Instant::now();
+        let r = d.write_led_config(dock::MODE_SOLID, 60, 1, 0, &[(10, 120, 40)], &[], false);
+        eprintln!("solid #{i}: {:?} {:?}", t.elapsed(), r.err());
+    }
+    let frame: Vec<(u8, u8, u8)> = (0..162).map(|i| (((i * 3) % 200) as u8, 40, 90)).collect();
+    for i in 0..3 {
+        let t = std::time::Instant::now();
+        let r = d.write_led_config(dock::MODE_CUSTOM, 60, 2, 0, &[], &[frame.clone()], false);
+        eprintln!("1 frame #{i}: {:?} {:?}", t.elapsed(), r.err());
+    }
+    let two = vec![frame.clone(), frame.clone()];
+    let t = std::time::Instant::now();
+    let r = d.write_led_config(dock::MODE_CUSTOM, 60, 2, 0, &[], &two, false);
+    eprintln!("2 frames: {:?} {:?}", t.elapsed(), r.err());
+
+    // A burst, as a music mode would write: is 8 fps sustainable?
+    let base: Vec<(u8, u8, u8)> = (0..162).map(|i| ((i * 3) as u8, 40, 90)).collect();
+    let t_burst = std::time::Instant::now();
+    let mut worst = std::time::Duration::ZERO;
+    let mut fails = 0;
+    for i in 0..20 {
+        let level = ((i % 10) * 20) as u8;
+        let f: Vec<(u8, u8, u8)> = base.iter().map(|c| (c.0.saturating_add(level), c.1, c.2)).collect();
+        let t = std::time::Instant::now();
+        if d.write_led_config(dock::MODE_CUSTOM, 60, 2, 0, &[], &[f], false).is_err() {
+            fails += 1;
+        }
+        worst = worst.max(t.elapsed());
+    }
+    eprintln!("burst 20 frames: {:?} total, worst {:?}, fails {fails}", t_burst.elapsed(), worst);
+
+    let k: DockKeep = crate::load_json("dock-keep.json");
+    if !k.frames.is_empty() {
+        let t = std::time::Instant::now();
+        let r = send(&k);
+        eprintln!("restore ({} frames): {:?} {:?}", k.frames.len(), t.elapsed(), r.err());
+    }
+}
+
 /// Background loop: watch the dock's 239 report; when a pad goes onto the dock
 /// with "Intelligent start" on, the firmware darkens the dock as the pad falls
 /// asleep — wait for that, then send the remembered picture again.
@@ -187,6 +238,54 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
             let _ = crate::save_json("dock-keep.json", &keep);
         }
     });
+
+    // Music mode: flashes over the picture, in time with what is playing.
+    let before = crate::dockmusic::load();
+    let mut music = before.clone();
+    let mut probe: Option<[u8; 3]> = None;
+    let mut restore = false;
+    theme::card(ui, t("Светомузыка", "Light to the music"), |ui| {
+        theme::hint(ui, t(
+            "Вспышки поверх картинки в такт музыке: бас бьёт — картинка вспыхивает твоим цветом и гаснет. Слушает звук компьютера (музыка, игра, видео), а не картинку. Док обновляет кадр примерно за 0,12 с, поэтому это именно «в такт», а не плавный анализатор спектра.",
+            "Flashes over the picture on the beat. Listens to the computer's sound; the dock updates a frame in about 0.12 s, so it is a beat machine, not a spectrum.",
+        ));
+        ui.add_space(6.0);
+        theme::row(ui, t("Включить", "Enable"), Some(t(
+            "Работает фоновой службой, даже когда FlyHub закрыт. Выключишь — картинка вернётся.",
+            "Runs as a background service, even with FlyHub closed.",
+        )), |ui| { theme::toggle(ui, &mut music.enabled); });
+        theme::row(ui, t("Цвет вспышки", "Flash colour"), None, |ui| {
+            let mut c = music.colour;
+            ui.color_edit_button_srgb(&mut c);
+            music.colour = c;
+        });
+        theme::slider_row(ui, t("Чувствительность", "Sensitivity"), Some(t("Левее — вспышки чаще, правее — только сильные удары.", "Lower flashes more often.")), &mut music.sensitivity, 0.3..=2.5);
+        theme::slider_row(ui, t("Яркость вспышки", "Flash brightness"), None, &mut music.brightness, 20..=100);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(t("Проверить:", "Try:")).color(theme::TXT3));
+            if theme::button(ui, app.dock_online, t("Вспышка сейчас", "Flash now")) {
+                probe = Some(music.colour);
+            }
+            if theme::button(ui, app.dock_online, t("Вернуть картинку", "Back to the picture")) {
+                restore = true;
+            }
+        });
+    });
+    if music.enabled != before.enabled || music.sensitivity != before.sensitivity || music.colour != before.colour || music.brightness != before.brightness {
+        crate::dockmusic::save(&music);
+    }
+    if let Some(c) = probe {
+        let brightness = music.brightness.max(20);
+        app.bg_write(t("Вспышка отправлена", "Flash sent"), move || {
+            let f = crate::dockmusic::flash_probe(c);
+            flyhub_core::proto::dock::DockHandle::open()
+                .and_then(|d| d.write_led_config(flyhub_core::proto::dock::MODE_CUSTOM, brightness, 2, 0, &[], &[f], false).map(|_| ()))
+        }, reread_dock);
+    }
+    if restore {
+        app.bg_write(t("Картинка возвращена", "Picture restored"), || { crate::dockmusic::restore(); Ok(()) }, |_| {});
+    }
 
     theme::card(ui, t("Эффекты", "Effects"), |ui| {
         let modes: [(&str, &str, &str); 7] = [

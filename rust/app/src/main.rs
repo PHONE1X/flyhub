@@ -12,6 +12,7 @@
 mod audio;
 mod battery;
 mod dockview;
+mod dockmusic;
 mod hotkeys;
 mod theme;
 mod views;
@@ -532,6 +533,18 @@ fn main() -> eframe::Result<()> {
     }
     if args.first().map(String::as_str) == Some("--battery-watch") {
         battery::watch_loop();
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--dock-restore") {
+        dockmusic::restore();
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--dock-music") {
+        dockmusic::music_loop();
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--dock-bench") {
+        dockview::bench();
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("--dock-seed-cat") {
