@@ -133,6 +133,17 @@ pub fn controller(ui: &mut egui::Ui, app: &mut App) {
                 "≈20%: the pad blinks red. That is a separate power LED. Put it on the dock.",
             ));
         }
+        // Off by default: a notice about a blink the user can see anyway is noise.
+        let mut warn = crate::battery::warnings_enabled();
+        theme::row(ui, t("Предупреждать о низком заряде", "Warn on low charge"), Some(t(
+            "Уведомление на 40% и на 20%, не чаще раза в 6 часов. По умолчанию выключено.",
+            "A notice at 40% and 20%, at most once per 6 hours.",
+        )), |ui| {
+            if theme::toggle(ui, &mut warn) {
+                crate::battery::set_warnings(warn);
+            }
+        });
+        let _ = charging;
         theme::hint(ui, t(
             "Пад отдаёт пять ступеней, каждая ≈ 20%, так что точнее процента не бывает. FlyHub опрашивает заряд раз в 3 секунды, пока окно открыто, и раз в 20 секунд фоновой службой — она предупредит уведомлением на 40% и на 20%.",
             "Five steps of about 20% each; FlyHub polls every 3 s and warns at 40% and 20%.",

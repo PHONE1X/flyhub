@@ -564,6 +564,17 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
+    // A start/exit trace: without it a vanished window cannot be told from a
+    // crash or a kill.
+    let note = |line: &str| {
+        let _ = std::fs::create_dir_all(config_dir());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config_dir().join("life.log")) {
+            use std::io::Write;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let _ = writeln!(f, "{now} pid={} {line}", std::process::id());
+        }
+    };
+    note("start");
     let r = eframe::run_native(
         "FlyHub",
         options,
@@ -581,5 +592,6 @@ fn main() -> eframe::Result<()> {
             let _ = writeln!(f, "window ended with an error: {e}");
         }
     }
+    note(&format!("exit: {r:?}").chars().take(300).collect::<String>());
     r
 }

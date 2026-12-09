@@ -16,6 +16,33 @@ pub mod daemon;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+/// Is anything that could ask for rumble running? A game under Proton is a
+/// reaper/SteamLaunch pair. No game, no rumble — that is what stops a stuck
+/// level from buzzing forever after a crash.
+#[cfg(target_os = "linux")]
+pub fn game_process_running() -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return true };
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str() else { continue };
+        if !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            let cmd = String::from_utf8_lossy(&cmd);
+            if cmd.contains("reaper") && cmd.contains("SteamLaunch") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn game_process_running() -> bool {
+    true
+}
+
 #[cfg(windows)]
 pub mod windows;
 
@@ -41,7 +68,10 @@ pub const REFRESH: Duration = Duration::from_millis(250);
 /// stop when N runs out, so a level is held until the next event. The old
 /// 400 ms here cut long rumbles short and zeroed the *grip* motors too — that
 /// was the "rumble feels weak" bug.
-pub const SILENCE: Duration = Duration::from_secs(60);
+/// The pad holds whatever level it was last sent, so a game that dies without
+/// a "stop" must not keep the motors running. Games repeat their rumble about
+/// 60 times a second while it lasts; 3 s of silence means it is over.
+pub const SILENCE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default)]
 pub struct Levels {
@@ -124,7 +154,6 @@ pub struct Composer {
     slow: [f32; 2],
     kick: [f32; 2],
     last_tick: Instant,
-    game_peak: f32,
     phase: [f32; 2],
     smooth: [f32; 2],
 }
@@ -140,7 +169,6 @@ impl Composer {
             slow: [0.0; 2],
             kick: [0.0; 2],
             last_tick: Instant::now(),
-            game_peak: 40.0,
             phase: [0.0, 0.25],
             smooth: [0.0; 2],
         }
@@ -190,8 +218,13 @@ impl Composer {
             let _ = sustained;
             let raw = (body * pulse + impulse) * depth * k;
             // The motors do not move below ~60; lift anything real above it.
-            let cap = (s.trig_max as f32).max(60.0);
-            let target = if raw < 6.0 || depth == 0.0 { 0.0 } else { (55.0 + raw * 0.5).min(cap) };
+            // Proportional, not "base + something": with a fixed 55 floor and a
+            // 70 ceiling every strength above 0.4 clamped to the ceiling, so the
+            // sliders did nothing. The motor does not turn below ~42, so the
+            // range starts there and the strength walks it up to the cap.
+            let cap = (s.trig_max as f32).clamp(60.0, 255.0);
+            let v = (raw / 210.0).clamp(0.0, 1.0);
+            let target = if raw < 6.0 || depth == 0.0 || v < 0.04 { 0.0 } else { 42.0 + (cap - 42.0) * v };
             // Ease in and out: on/off swings are what rattle the trigger.
             // Rise over ~35 ms, fall over ~120 ms.
             let tau = if target > self.smooth[i] { 0.035 } else { 0.120 };
@@ -214,16 +247,10 @@ impl Composer {
         // The grips are sent at exactly the game's level: xpad sends that same
         // level too, and two different values alternating is a buzz.
         let (raw_gl, raw_gr) = (gl, gr);
-        // Games under Proton often send a few percent of the motor range; in
-        // auto mode lift the game's own rumble to a usable level, judged
-        // against what this game has sent lately.
-        if settings.auto {
-            let raw = gl.max(gr) as f32;
-            self.game_peak = (self.game_peak * 0.9995).max(raw).max(40.0);
-            let gain = (190.0 / self.game_peak).clamp(1.0, 4.0);
-            gl = ((gl as f32) * gain).min(255.0) as u8;
-            gr = ((gr as f32) * gain).min(255.0) as u8;
-        }
+        // No lift of the game's own rumble. The pad already receives xpad's
+        // packet at the game's level, and our amplified copy fought it; worse,
+        // an amplified level stuck at 255 is a pad that never stops buzzing.
+        // The triggers work from onsets instead, which needs no lift.
         if settings.audio {
             let (a_s, a_w, a_at) = *shared.audio.lock().unwrap();
             if now.duration_since(a_at) < Duration::from_millis(150) && (a_s > 0 || a_w > 0) {
@@ -285,11 +312,13 @@ impl Composer {
         let auto_on = settings.auto && settings.enabled && shared.enabled.load(Ordering::Relaxed);
         if !game_active {
             // Let the triggers ease out instead of cutting to zero: a hard stop
-            // is the rattle.
+            // is the rattle. The ease is short and bounded, so a stuck level
+            // can never leave the motors running.
             if auto_on && (self.smooth[0] > 0.0 || self.smooth[1] > 0.0) {
                 let f = self.auto_frame(&settings, 0, 0, pos, now);
                 return Frame { grip_l: 0, grip_r: 0, ..f };
             }
+            self.smooth = [0.0; 2];
             self.last_tick = now;
             return Frame::default();
         }
@@ -336,6 +365,9 @@ where
     let mut last: Option<Frame> = None;
     let mut last_sent = Instant::now() - REFRESH;
     let mut last_seq = shared.event_seq.load(Ordering::Relaxed);
+    // Whatever the last run left behind, stop it now: the pad keeps its last
+    // level forever, so a crash means a pad that never stops buzzing.
+    let _ = send(&rumble_frame(0, 0, 0, 0));
     while !stop.load(Ordering::Relaxed) {
         // A game event just went out through xpad as well, and that packet
         // reset the trigger motors. Land our frame right after it — waiting for
@@ -350,6 +382,9 @@ where
         // Factory mode: FlyHub leaves the pad alone so its own firmware drives
         // the triggers. One zero frame stops anything we started, then silence.
         let stock = !shared.settings.lock().unwrap().enabled;
+        // A stuck level cannot buzz forever: the game's rumble goes silent in
+        // `SILENCE` and the frame goes to zero here. (A process check was tried
+        // and removed: it also silenced the app's own test button.)
         if stock {
             if last.map(|l| l.trig_l != 0 || l.trig_r != 0).unwrap_or(false) {
                 let _ = send(&rumble_frame(0, 0, 0, 0));
@@ -380,6 +415,8 @@ where
         }
         std::thread::sleep(Duration::from_millis(4));
     }
+    // Shutting down: leave the pad quiet, not stuck at the last frame.
+    let _ = send(&rumble_frame(0, 0, 0, 0));
 }
 
 #[cfg(test)]
@@ -462,10 +499,11 @@ mod tests {
 
     #[test]
     fn a_long_rumble_is_held_and_a_stop_ends_it() {
-        // A game sends one "start" for a long effect; it must not fade at 0.4 s.
+        // A game repeats its rumble while it lasts; the frame is held, not
+        // faded at 0.4 s, and the game's stop ends it.
         let s = Shared::new(TriggerSettings::default());
         s.levels.lock().unwrap().set(255, 255);
-        s.levels.lock().unwrap().at = Some(Instant::now() - Duration::from_secs(5));
+        s.levels.lock().unwrap().at = Some(Instant::now() - Duration::from_secs(2));
         let mut c = Composer::new();
         assert_eq!(c.compose(&s, Instant::now()).grip_l, 255);
         // The kernel's stop event sets zero, and that ends it.

@@ -73,12 +73,57 @@ fn notify(title: &str, body: &str) {
     let _ = (title, body);
 }
 
-/// Run the watcher: poll the pad, record what it says, warn on the way down.
+/// Warnings are off unless asked for, and even then they are rate-limited: the
+/// dock's "charging" flag flickers at 100%, which used to re-arm them on every
+/// poll, and so did every service restart.
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct WarnPrefs {
+    pub enabled: bool,
+    /// Unix seconds of the last notification, per threshold.
+    pub low_at: u64,
+    pub empty_at: u64,
+}
+
+const WARN_FILE: &str = "battery-warn.json";
+/// At most one warning per threshold per 6 hours.
+const EVERY: u64 = 6 * 3600;
+
+fn prefs() -> WarnPrefs {
+    crate::load_json(WARN_FILE)
+}
+
+pub fn warnings_enabled() -> bool {
+    prefs().enabled
+}
+
+pub fn set_warnings(on: bool) {
+    let mut p = prefs();
+    p.enabled = on;
+    let _ = crate::save_json(WARN_FILE, &p);
+}
+
+fn warn(kind: &str, title: &str, body: &str) {
+    let mut p = prefs();
+    if !p.enabled {
+        return;
+    }
+    let at = now();
+    let last = if kind == "low" { p.low_at } else { p.empty_at };
+    if at.saturating_sub(last) < EVERY {
+        return;
+    }
+    if kind == "low" {
+        p.low_at = at;
+    } else {
+        p.empty_at = at;
+    }
+    let _ = crate::save_json(WARN_FILE, &p);
+    notify(title, body);
+}
+
+/// Run the watcher: poll the pad, record what it says, warn when asked.
 pub fn watch_loop() {
-    let mut last_level: Option<u8> = None;
-    let mut warned_low = false;
-    let mut warned_empty = false;
-    // The pad leaves USB when it sleeps, so "missing" is normal and not a warning.
     loop {
         if let Ok(pad) = flyhub_core::proto::pad::PadHandle::open() {
             if let Ok(s) = pad.status() {
@@ -90,38 +135,18 @@ pub fn watch_loop() {
                     firmware: s.firmware.clone(),
                 };
                 store(&rec);
-
                 if !s.charging {
-                    // Reset the warnings once the pad is back above the line.
-                    if rec.level >= 3 {
-                        warned_low = false;
-                        warned_empty = false;
-                    }
-                    if rec.level <= 1 && warned_low {
-                        // Already said it; do not nag every 20 seconds.
-                    } else if rec.level == 2 && !warned_low {
-                        warned_low = true;
-                        notify(
-                            "Геймпад: заряд ниже половины",
-                            "Осталось около 40%. Мигание начнётся на 20%.",
-                        );
-                    }
-                    if rec.level <= 1 && !warned_empty {
-                        warned_low = true;
-                        warned_empty = true;
-                        notify(
+                    if rec.level == 2 {
+                        warn("low", "Геймпад: заряд ниже половины", "Осталось около 40%. Мигание начнётся на 20%.");
+                    } else if rec.level <= 1 {
+                        warn(
+                            "empty",
                             "Геймпад разряжен: около 20%",
                             "Пад мигает красным — это индикатор питания, подсветка тут не при чём. Поставь на док.",
                         );
                     }
-                } else {
-                    warned_low = false;
-                    warned_empty = false;
                 }
-                last_level = Some(rec.level);
             }
-        } else {
-            let _ = last_level;
         }
         std::thread::sleep(Duration::from_secs(20));
     }
