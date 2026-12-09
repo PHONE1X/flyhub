@@ -156,6 +156,8 @@ pub struct Composer {
     last_tick: Instant,
     phase: [f32; 2],
     smooth: [f32; 2],
+    hold_until: [Instant; 2],
+    duty_phase: f32,
 }
 
 impl Composer {
@@ -171,6 +173,8 @@ impl Composer {
             last_tick: Instant::now(),
             phase: [0.0, 0.25],
             smooth: [0.0; 2],
+            hold_until: [Instant::now(); 2],
+            duty_phase: 0.0,
         }
     }
 
@@ -182,6 +186,8 @@ impl Composer {
     fn auto_frame(&mut self, s: &TriggerSettings, gl: u8, gr: u8, pos: [u8; 2], now: Instant) -> Frame {
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.0, 0.05);
         self.last_tick = now;
+        // One duty window: 110 ms reads as a flutter, not as a slow blink.
+        self.duty_phase = (self.duty_phase + dt / 0.110).fract();
         let g = [gl as f32, gr as f32];
         let follow = 1.0 - (-dt / 0.35).exp();
         let fade = (-dt / 0.09).exp();
@@ -232,7 +238,22 @@ impl Composer {
             if self.smooth[i] < 45.0 && target == 0.0 {
                 self.smooth[i] = 0.0;
             }
-            out[i] = self.smooth[i];
+            // A tap too short to spin the motor up is still held long enough to
+            // be felt: "short click gives nothing" was this.
+            if target > 0.0 {
+                self.hold_until[i] = now + Duration::from_millis(s.trig_min_ms as u64);
+            }
+            // Duty cycle: the motor cannot go below ~40, so a quieter setting
+            // means switching it on for a shorter part of each 110 ms window.
+            let duty = (s.trig_duty.clamp(10, 100) as f32) / 100.0;
+            let gate = if duty >= 1.0 {
+                1.0
+            } else {
+                let ph = (self.duty_phase + i as f32 * 0.5).fract();
+                if ph < duty { 1.0 } else { 0.0 }
+            };
+            let alive = target > 0.0 || now < self.hold_until[i];
+            out[i] = if alive { self.smooth[i] * gate } else { 0.0 };
         }
         Frame { grip_l: gl, grip_r: gr, trig_l: out[0] as u8, trig_r: out[1] as u8 }
     }

@@ -272,13 +272,10 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
         // A live preview of the wedge: the same maths the dock gets, drawn with
         // the app's own palette so the look can be judged without the hardware.
         ui.add_space(4.0);
-        let preview_level = if music.enabled && app.dock_online {
-            // The service animates the hardware; in the window show the shape at
-            // the current colour so the look is clear.
-            0.55
-        } else {
-            0.55
-        };
+        // Live: the service publishes its level, so this is what the dock is
+        // showing right now, not a mock-up.
+        let live = if music.enabled { crate::dockmusic::live() } else { None };
+        let preview_level = live.map(|l| l.level).unwrap_or(0.45);
         let frame = crate::dockmusic::preview_frame(&music.style, preview_level, music.colour);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 150.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
@@ -297,7 +294,11 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
                 painter.circle_filled(centre, pitch * 0.30, egui::Color32::from_rgb(cr, cg, cb));
             }
         }
-        theme::hint(ui, t("Так выглядит клин: снизу заполняется по басу, сверху картинка остаётся.", "The wedge: fills from the bottom with the bass; the picture stays above."));
+        theme::hint(ui, if live.is_some() {
+            t("Живой вид дока сейчас. Меняется на лету: цвет, стиль и чувствительность применяются сразу.", "Live view of the dock. Colour, style and sensitivity apply immediately.")
+        } else {
+            t("Так выглядит клин. Включи светомузыку — здесь будет живой уровень с дока.", "The wedge. Turn music mode on for a live view.")
+        });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(t("Проверить:", "Try:")).color(theme::TXT3));
@@ -309,8 +310,13 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
             }
         });
     });
-    if music.enabled != before.enabled || music.sensitivity != before.sensitivity || music.colour != before.colour || music.brightness != before.brightness {
+    // Every field, style included: a field left out of this check silently
+    // reverts on the next repaint.
+    if music != before {
         crate::dockmusic::save(&music);
+    }
+    if music.enabled {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
     }
     if let Some(c) = probe {
         let brightness = music.brightness.max(20);

@@ -15,7 +15,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MusicCfg {
     pub enabled: bool,
@@ -45,6 +45,34 @@ pub fn load() -> MusicCfg {
 
 pub fn save(c: &MusicCfg) {
     let _ = crate::save_json(FILE, c);
+}
+
+/// What the service is showing right now: the window reads this to animate its
+/// preview, so the look can be judged without watching the dock.
+pub const LIVE_FILE: &str = "music-live.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Copy)]
+#[serde(default)]
+pub struct Live {
+    pub level: f32,
+    pub beat: u64,
+    pub at: u64,
+}
+
+pub fn live() -> Option<Live> {
+    let text = std::fs::read_to_string(crate::config_dir().join(LIVE_FILE)).ok()?;
+    let v: Live = serde_json::from_str(&text).ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // Stale means the service is not running; show a still preview then.
+    if now.saturating_sub(v.at) > 5 {
+        return None;
+    }
+    Some(v)
+}
+
+fn publish(level: f32, beat: u64) {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = crate::save_json(LIVE_FILE, &Live { level, beat, at });
 }
 
 const RATE: u32 = 4000;
@@ -219,7 +247,7 @@ pub fn music_loop() {
 pub struct Beat {
     fast: f32,
     slow: f32,
-    rise: f32,
+    pub rise: f32,
     /// A beat fires on the rising edge only: the sound has to fall back down
     /// before the next one counts, or one kick reads as four.
     armed: bool,
@@ -290,18 +318,95 @@ mod tests {
     }
 }
 
-fn run(cfg: &MusicCfg) -> Result<(), String> {
-    let target = resolve_target(&std::env::var("FLYHUB_MUSIC_TARGET").unwrap_or_else(|_| "@DEFAULT_MONITOR@".into()));
-    if std::env::var_os("FLYHUB_MUSIC_TRACE").is_some() {
-        eprintln!("[flyhub-music] target {target}");
+/// Where the sound may be: every sink monitor plus the virtual sources
+/// EasyEffects and friends insert. On this machine the default sink's monitor
+/// reads all zeros while the audible path goes through EasyEffects, so one
+/// fixed target is not enough — the service listens to several and takes the
+/// loudest.
+fn sources() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(o) = std::env::var("FLYHUB_MUSIC_TARGET") {
+        out.push(resolve_target(&o));
+        return out;
     }
-    let mut child = Command::new("pw-record")
-        .args(["--raw", "--target", &target, "--rate", &RATE.to_string(), "--channels", "1", "--format", "s16", "--latency", "10ms", "-"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("pw-record: {e}"))?;
-    let mut out = child.stdout.take().ok_or("no audio stream")?;
+    if let Ok(o) = std::process::Command::new("pactl").args(["list", "short", "sources"]).output() {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let mut f = line.split_whitespace();
+            let (Some(id), Some(name)) = (f.next(), f.next()) else { continue };
+            if name.ends_with(".monitor")
+                || name == "easyeffects_source"
+                || name.starts_with("easyeffects_sink")
+                || name.ends_with(".output")
+            {
+                out.push(id.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("@DEFAULT_MONITOR@".into());
+    }
+    out.truncate(6);
+    out
+}
+
+fn run(cfg: &MusicCfg) -> Result<(), String> {
+    // Live settings: the writer reads colour/style/brightness on every frame and
+    // the analyser reads sensitivity on every chunk, so moving a slider shows up
+    // on the next frame instead of after a restart of the whole audio pipeline.
+    let live = std::sync::Arc::new(std::sync::Mutex::new(cfg.clone()));
+    let live_w = live.clone();
+    let live_a = live.clone();
+    let off = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let off_w = off.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(400));
+        let now = load();
+        if !now.enabled {
+            off_w.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        *live_w.lock().unwrap() = now;
+    });
+    let targets = sources();
+    if std::env::var_os("FLYHUB_MUSIC_TRACE").is_some() {
+        eprintln!("[flyhub-music] sources {targets:?}");
+    }
+    let mut children = Vec::new();
+    let mut outs: Vec<std::process::ChildStdout> = Vec::new();
+    for t in &targets {
+        if let Ok(mut c) = Command::new("pw-record")
+            .args(["--raw", "--target", t, "--rate", &RATE.to_string(), "--channels", "1", "--format", "s16", "--latency", "10ms", "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(o) = c.stdout.take() {
+                outs.push(o);
+            }
+            children.push(c);
+        }
+    }
+    if outs.is_empty() {
+        return Err("no audio source could be opened".into());
+    }
+    // Read each stream on its own thread into a shared per-source level.
+    let levels: Vec<std::sync::Arc<std::sync::atomic::AtomicU32>> =
+        (0..outs.len()).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0f32.to_bits()))).collect();
+    for (mut out, slot) in outs.into_iter().zip(levels.iter().cloned()) {
+        std::thread::spawn(move || {
+            let mut lp = LowPass::new(150.0);
+            let mut buf = [0u8; CHUNK * 2];
+            while out.read_exact(&mut buf).is_ok() {
+                let mut low = 0.0f32;
+                for i in 0..CHUNK {
+                    let x = i16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]) as f32 / 32768.0;
+                    let l = lp.run(x);
+                    low += l * l;
+                }
+                slot.store((low / CHUNK as f32).sqrt().to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
 
     let keep: DockKeep = crate::load_json("dock-keep.json");
     // What sits under the flashes: the last picture, or a dim plate if none.
@@ -329,10 +434,7 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
     let running_w = running.clone();
     let beat_seq_w = beat_seq.clone();
     let base_for_writer = frames.clone();
-    let brightness = cfg.brightness.max(20);
     let keep_brightness = keep.brightness.max(20);
-    let tint = cfg.colour;
-    let style = cfg.style.clone();
     let writer = std::thread::spawn(move || {
         let mut dock = Dock { handle: None };
         let mut next = 0usize;
@@ -344,6 +446,10 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
             let l = f32::from_bits(level_w.load(std::sync::atomic::Ordering::Relaxed));
             let p = f32::from_bits(pulse_w.load(std::sync::atomic::Ordering::Relaxed));
             let under = &base_for_writer[next % base_for_writer.len()];
+            let (style, tint, brightness) = {
+                let c = live.lock().unwrap();
+                (c.style.clone(), c.colour, c.brightness.max(20))
+            };
             let frame = match style.as_str() {
                 "flash" => flash_frame(under, tint, p.max(l), lift),
                 "wave" => wave_frame(under, tint, phase, l, lift),
@@ -389,41 +495,36 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
         let _ = dock.write(&base_for_writer[next % base_for_writer.len()], keep_brightness);
     });
 
-    let mut lp = LowPass::new(150.0);
     let mut beat = Beat::new(cfg.sensitivity);
     let mut last_beat = Instant::now() - Duration::from_secs(1);
-    let mut last_cfg_check = Instant::now();
-    let mut buf = [0u8; CHUNK * 2];
     let mut smooth_level = 0.0f32;
     let mut pulse = 0.0f32;
     let mut peak = 0.02f32;
+    let mut last_publish = Instant::now();
 
     loop {
-        if out.read_exact(&mut buf).is_err() {
+        std::thread::sleep(Duration::from_millis(10));
+        if off.load(std::sync::atomic::Ordering::Relaxed) {
+            for c in &mut children {
+                let _ = c.kill();
+            }
             running.store(false, std::sync::atomic::Ordering::Relaxed);
             let _ = writer.join();
-            return Err("audio stream ended".into());
+            return Ok(());
         }
-        if last_cfg_check.elapsed() > Duration::from_secs(2) {
-            last_cfg_check = Instant::now();
-            if !load().enabled {
-                let _ = child.kill();
-                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                let _ = writer.join();
-                return Ok(());
-            }
+        // Sensitivity is read live too, so the slider takes effect at once.
+        let sens = live_a.lock().unwrap().sensitivity;
+        if (beat.rise - (1.25 + 0.55 * (sens.clamp(0.3, 2.5) / 2.5))).abs() > 0.001 {
+            beat = Beat::new(sens);
         }
 
-        let mut low = 0.0f32;
-        let mut full = 0.0f32;
-        for i in 0..CHUNK {
-            let x = i16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]) as f32 / 32768.0;
-            let l = lp.run(x);
-            low += l * l;
-            full += x * x;
+        // The loudest source wins: whichever path carries the music.
+        let low = levels.iter().map(|l| f32::from_bits(l.load(std::sync::atomic::Ordering::Relaxed))).fold(0.0f32, f32::max);
+        if last_publish.elapsed() > Duration::from_millis(120) {
+            last_publish = Instant::now();
+            publish(smooth_level, beat_seq.load(std::sync::atomic::Ordering::Relaxed));
         }
-        let low = (low / CHUNK as f32).sqrt();
-        let full = (full / CHUNK as f32).sqrt();
+        let full = low;
 
         // Level: normalised against the loudest thing heard lately, so a quiet
         // track still fills the meter and a loud one does not slam it shut.

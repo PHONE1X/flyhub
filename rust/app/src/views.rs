@@ -798,6 +798,14 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
                     }
                 }
             });
+            changed |= theme::slider_row(ui, t("Скважность (слабее)", "Duty cycle (softer)"), Some(t(
+                "Мотор курка не крутится ниже ~40 из 255, поэтому «тише» — это короче включение. 100% — ровно, 20–30% — редкие лёгкие толчки, 10% — почти незаметно.",
+                "The trigger motor does not turn below ~40/255, so quieter means shorter pulses. 100% steady, 20–30% light ticks, 10% barely there.",
+            )), &mut app.trig.trig_duty, 10..=100);
+            changed |= theme::slider_row(ui, t("Держать короткое нажатие, мс", "Hold a short tap, ms"), Some(t(
+                "Короткий клик по курку тоже даёт вибрацию, а не глотается.",
+                "A short tap still vibrates instead of being swallowed.",
+            )), &mut app.trig.trig_min_ms, 0..=250);
             let mut adaptive = app.trig.adaptive;
             theme::row(ui, t("Псевдоадаптивные курки", "Pseudo-adaptive triggers"), Some(t(
                 "Вкл — сила зависит от глубины нажатия, отпущенный курок молчит, на середине хода щелчок. Выкл — курки вибрируют вместе с игрой всегда, даже отпущенные.",

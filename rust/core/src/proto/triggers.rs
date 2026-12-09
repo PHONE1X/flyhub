@@ -70,6 +70,12 @@ pub struct TriggerSettings {
     /// Highest level the triggers get in auto mode. Steady levels do not rattle;
     /// on/off swings above ~130 do.
     pub trig_max: u8,
+    /// Share of the time the trigger motors are actually on, 10..100 %.
+    /// The motors do not turn below ~40, so "quieter" means shorter pulses,
+    /// not a lower level: 10 % is barely a tick, 100 % is continuous.
+    pub trig_duty: u8,
+    /// A hit shorter than this is still held this long, so a tap is felt.
+    pub trig_min_ms: u32,
     /// Auto, but the triggers only rumble while pressed.
     pub only_pressed: bool,
 }
@@ -98,6 +104,8 @@ impl Default for TriggerSettings {
             audio_strength: 1.0,
             adaptive: false,
             trig_max: 130,
+            trig_duty: 100,
+            trig_min_ms: 90,
             only_pressed: false,
         }
     }
