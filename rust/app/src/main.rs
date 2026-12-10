@@ -98,6 +98,9 @@ pub struct App {
     pub light_retry: Instant,
     pub dock_retry: Instant,
     pub hotkeys: hotkeys::Hotkeys,
+    /// Cached dock picture: the file is large and the page redraws constantly.
+    dock_keep: Option<dockview::DockKeep>,
+    dock_keep_mtime: Option<std::time::SystemTime>,
     /// Windows: the close button minimises (the background work lives in
     /// this process); only "Quit" really exits.
     pub quitting: bool,
@@ -131,17 +134,30 @@ pub fn save_json<T: serde::Serialize>(name: &str, value: &T) -> Result<(), Strin
     let dir = config_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(name), text).map_err(|e| e.to_string())
+    // Write beside the target and rename: a crash or a kill in the middle of a
+    // write used to leave a truncated file, and the next start read it as
+    // "no settings" and fell back to defaults. That is why settings "reset".
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join(name)).map_err(|e| e.to_string())
 }
 
 pub fn library_dir() -> std::path::PathBuf {
     config_dir().join("profiles")
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Prefs {
     lang_en: bool,
+    light_colour: [u8; 3],
+    light_brightness: u8,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { lang_en: false, light_colour: [0x3a, 0xae, 0xf0], light_brightness: 50 }
+    }
 }
 
 impl App {
@@ -164,8 +180,8 @@ impl App {
             key_edits: Default::default(),
             motion_edit: None,
             pad_light: None,
-            light_colour: [0x3a, 0xae, 0xf0],
-            light_brightness: 50,
+            light_colour: prefs.light_colour,
+            light_brightness: prefs.light_brightness,
             dock_info: None,
             dock_led: None,
             dock_mode: "pulse".into(),
@@ -192,6 +208,8 @@ impl App {
             light_retry: Instant::now() - Duration::from_secs(60),
             dock_retry: Instant::now() - Duration::from_secs(60),
             hotkeys: load_json(hotkeys::FILE),
+            dock_keep: None,
+            dock_keep_mtime: None,
             quitting: false,
         };
         if app.remap.enabled {
@@ -318,8 +336,29 @@ impl App {
         });
     }
 
-    fn save_prefs(&self) {
-        let _ = save_json("prefs.json", &Prefs { lang_en: !self.ru });
+    /// The dock picture, parsed once and kept until the file changes.
+    pub fn dock_keep_cache(&mut self) -> dockview::DockKeep {
+        let path = config_dir().join("dock-keep.json");
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if mtime != self.dock_keep_mtime || self.dock_keep.is_none() {
+            self.dock_keep = Some(load_json("dock-keep.json"));
+            self.dock_keep_mtime = mtime;
+        }
+        self.dock_keep.clone().unwrap_or_default()
+    }
+
+    /// Drop the cache after we write the file ourselves.
+    pub fn forget_dock_keep(&mut self) {
+        self.dock_keep = None;
+        self.dock_keep_mtime = None;
+    }
+
+    pub fn save_prefs(&self) {
+        let _ = save_json("prefs.json", &Prefs {
+            lang_en: !self.ru,
+            light_colour: self.light_colour,
+            light_brightness: self.light_brightness,
+        });
     }
 
     fn nav_item(&mut self, ui: &mut egui::Ui, page: Page, label: &str) {
@@ -347,6 +386,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.ctx.is_none() {
             self.ctx = Some(ctx.clone());
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(config_dir().join("life.log"))
+                .map(|mut f| {
+                    use std::io::Write;
+                    let _ = writeln!(f, "close requested by the window manager");
+                });
         }
         #[cfg(windows)]
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {

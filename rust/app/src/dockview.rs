@@ -124,7 +124,9 @@ pub fn keeper_loop() {
             continue;
         }
         let present = flyhub_core::hid::list_flydigi().unwrap_or_default().iter().any(|n| n.product_id == 0x2401);
-        // Pad just left USB: it fell asleep on the dock. Put the picture back.
+        // Pad just left the air: it fell asleep on the dock. Put the picture back.
+        // The pad talks over the dock's hub, so this six-second upload happens
+        // only when the pad is gone, never while it is being used.
         if was_present && !present && last_restore.elapsed() > Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(1500));
             let _ = send(&keep);
@@ -163,7 +165,9 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
     });
     ui.add_space(10.0);
 
-    let mut keep: DockKeep = crate::load_json("dock-keep.json");
+    // `dock()` runs every frame; parsing a 50-frame picture 60 times a second is
+    // what froze the window. Cached, and re-read when the file changes.
+    let mut keep: DockKeep = app.dock_keep_cache();
     if keep.background == 0 && keep.frames.is_empty() {
         keep.background = 10;
     }
@@ -185,6 +189,8 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
         )), |ui| {
             if theme::toggle(ui, &mut keep.enabled) {
                 let _ = crate::save_json("dock-keep.json", &keep);
+            app.forget_dock_keep();
+                app.forget_dock_keep();
             }
         });
         let mut show = info.show_animation_when_charging;
@@ -219,6 +225,7 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
         theme::row(ui, t("Фикс включён", "Fix on"), None, |ui| { theme::toggle(ui, &mut app.dock_spark_fix); });
         if theme::slider_row(ui, t("Яркость фона анимаций", "Animation background"), Some(t("0 — чёрный (могут быть искры), 8–14 — почти не заметно.", "0 = black.")), &mut keep.background, 0..=30) {
             let _ = crate::save_json("dock-keep.json", &keep);
+            app.forget_dock_keep();
         }
     });
 

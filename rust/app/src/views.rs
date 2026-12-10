@@ -997,6 +997,9 @@ pub fn light(ui: &mut egui::Ui, app: &mut App) {
         theme::row(ui, t("Цвет", "Colour"), None, |ui| { ui.color_edit_button_srgb(&mut c); });
         app.light_colour = c;
         theme::slider_row(ui, t("Яркость", "Brightness"), None, &mut app.light_brightness, 1..=100);
+        // Colour and brightness are a preference, not just a transient: they
+        // are saved with every change (the file write is atomic).
+        app.save_prefs();
         ui.add_space(6.0);
         let leds = app.pad_light.as_ref().map(|l| l.led_count as usize).unwrap_or(10);
         ui.horizontal(|ui| {

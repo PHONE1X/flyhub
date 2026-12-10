@@ -57,11 +57,12 @@ use std::time::{Duration, Instant};
 
 /// Minimum gap between frames: about 60 a second, which is what the eye reads
 /// as continuous.
-/// The pad is full-speed USB (12 Mbit) and its vendor channel also carries the
-/// input reports. Writing a rumble frame 60 times a second starved that path,
-/// which shows as a pad that "tries to reconnect" and stutters in games.
-/// 30 ms is still 33 fps — plenty for rumble.
-pub const MIN_GAP: Duration = Duration::from_millis(30);
+/// Measured on this machine: the pad is not on a cable — it talks over the
+/// 2.4 GHz dongle that sits inside the dock's USB hub. Every rumble frame shares
+/// that link with the input reports, so a high write rate shows up as a pad that
+/// blinks amber ("searching") and loses input. 60 ms (about 16 a second) keeps
+/// the rumble smooth and the link clear.
+pub const MIN_GAP: Duration = Duration::from_millis(60);
 /// A click is its own frame and must not wait behind a normal one.
 pub const CLICK_GAP: Duration = Duration::from_millis(6);
 /// Re-send a non-zero frame this often, because the pad stops a motor that has
@@ -423,7 +424,9 @@ where
         let refresh_due =
             (frame.trig_l != 0 || frame.trig_r != 0) && now.duration_since(last_sent) > REFRESH;
         let gap = if frame.trig_l >= 200 || frame.trig_r >= 200 { CLICK_GAP } else { MIN_GAP };
-        let must = overwritten && (frame.trig_l != 0 || frame.trig_r != 0);
+        // A resend after the game's own packet is useful, but it must obey the
+        // same rate limit: on a wireless pad it is the rate that matters.
+        let must = overwritten && (frame.trig_l != 0 || frame.trig_r != 0) && now.duration_since(last_sent) >= gap;
         if must || ((changed || refresh_due) && now.duration_since(last_sent) >= gap) {
             match send(&rumble_frame(frame.grip_l, frame.grip_r, frame.trig_l, frame.trig_r)) {
                 Ok(()) => {

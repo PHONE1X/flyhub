@@ -10,6 +10,34 @@
 //! the light moves with the bass.
 
 use crate::dockview::DockKeep;
+
+/// Is the pad sending input right now? The dock and the pad's dongle share one
+/// USB hub: a 125 ms dock write can starve the pad's link, which shows as a
+/// yellow-blinking pad and lost input. While a game is being played, the light
+/// must yield.
+struct PadBusy {
+    pad: Option<flyhub_core::input::EvdevPad>,
+    last: std::time::Instant,
+}
+
+impl PadBusy {
+    fn new() -> Self {
+        Self { pad: None, last: std::time::Instant::now() - std::time::Duration::from_secs(5) }
+    }
+    fn busy(&mut self) -> bool {
+        if self.pad.is_none() {
+            self.pad = flyhub_core::input::EvdevPad::open().ok();
+        }
+        let Some(pad) = self.pad.as_mut() else { return false };
+        let e = pad.poll();
+        if !e.pressed.is_empty() || !e.released.is_empty() || !e.held.is_empty() {
+            self.last = std::time::Instant::now();
+        }
+        // Sticks and triggers move without button edges; a held button is the
+        // cheapest signal that a game is being played.
+        self.last.elapsed() < std::time::Duration::from_secs(4)
+    }
+}
 use flyhub_core::proto::{dock, effects};
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -437,6 +465,7 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
     let keep_brightness = keep.brightness.max(20);
     let writer = std::thread::spawn(move || {
         let mut dock = Dock { handle: None };
+        let mut busy = PadBusy::new();
         let mut next = 0usize;
         let mut last_written = Instant::now() - Duration::from_secs(1);
         let mut quiet_since: Option<Instant> = None;
@@ -458,7 +487,12 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
             let showing = if style == "flash" { p > 0.02 || l > 0.02 } else { l > 0.02 };
             if showing {
                 quiet_since = None;
-                if last_written.elapsed() >= Duration::from_millis(120) {
+                // While the pad is in use, do not write to the dock at all.
+                if busy.busy() {
+                    std::thread::sleep(Duration::from_millis(60));
+                    continue;
+                }
+                if last_written.elapsed() >= Duration::from_millis(200) {
                     // The wave is restarted by each beat and advances one step
                     // per written frame, so it can never outrun the dock.
                     let b = beat_seq_w.load(std::sync::atomic::Ordering::Relaxed);
