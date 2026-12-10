@@ -57,12 +57,16 @@ use std::time::{Duration, Instant};
 
 /// Minimum gap between frames: about 60 a second, which is what the eye reads
 /// as continuous.
-pub const MIN_GAP: Duration = Duration::from_millis(16);
+/// The pad is full-speed USB (12 Mbit) and its vendor channel also carries the
+/// input reports. Writing a rumble frame 60 times a second starved that path,
+/// which shows as a pad that "tries to reconnect" and stutters in games.
+/// 30 ms is still 33 fps — plenty for rumble.
+pub const MIN_GAP: Duration = Duration::from_millis(30);
 /// A click is its own frame and must not wait behind a normal one.
 pub const CLICK_GAP: Duration = Duration::from_millis(6);
 /// Re-send a non-zero frame this often, because the pad stops a motor that has
 /// not been refreshed.
-pub const REFRESH: Duration = Duration::from_millis(250);
+pub const REFRESH: Duration = Duration::from_millis(400);
 /// After this long without a game event everything goes quiet.
 /// Safety net only. A game sends "start, N ms" once and the kernel sends the
 /// stop when N runs out, so a level is held until the next event. The old

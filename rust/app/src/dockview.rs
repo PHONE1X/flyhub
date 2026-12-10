@@ -112,45 +112,28 @@ pub fn bench() {
 /// with "Intelligent start" on, the firmware darkens the dock as the pad falls
 /// asleep — wait for that, then send the remembered picture again.
 pub fn keeper_loop() {
-    let mut was_charging: Option<u8> = None;
+    // Watch the pad itself, not the charging flag: at 100 % that flag flickers,
+    // and every flicker used to trigger a full 50-frame upload — six seconds of
+    // traffic on the hub the pad is plugged into, which showed up as stutter.
+    let mut was_present = true;
+    let mut last_restore = std::time::Instant::now() - Duration::from_secs(120);
     loop {
         let keep: DockKeep = crate::load_json("dock-keep.json");
         if !keep.enabled || keep.frames.is_empty() {
             std::thread::sleep(Duration::from_secs(3));
             continue;
         }
-        let Ok(dev) = flyhub_core::hid::find_dock() else {
-            std::thread::sleep(Duration::from_secs(3));
-            continue;
-        };
-        let mut buf = [0u8; 64];
-        let mut latest = None;
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            match dev.dev.read_timeout(&mut buf, 200) {
-                Ok(n) if n > 9 && buf[0] == 0x5A && buf[2] == 0xEF => latest = Some(buf[7]),
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
-        drop(dev);
-        let Some(charging) = latest else { continue };
-        if was_charging == Some(0) && charging == 1 {
-            // Pad placed: wait until it drops off USB (asleep), then restore.
-            for _ in 0..40 {
-                let pad = flyhub_core::hid::list_flydigi().unwrap_or_default().iter().any(|n| n.product_id == 0x2401);
-                if !pad {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            std::thread::sleep(Duration::from_millis(1200));
+        let present = flyhub_core::hid::list_flydigi().unwrap_or_default().iter().any(|n| n.product_id == 0x2401);
+        // Pad just left USB: it fell asleep on the dock. Put the picture back.
+        if was_present && !present && last_restore.elapsed() > Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(1500));
             let _ = send(&keep);
+            last_restore = std::time::Instant::now();
         }
-        was_charging = Some(charging);
+        was_present = present;
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
-
 pub fn dock(ui: &mut egui::Ui, app: &mut App) {
     let ru = app.ru;
     let t = move |a: &'static str, b: &'static str| if ru { a } else { b };
