@@ -679,10 +679,11 @@ pub fn buttons(ui: &mut egui::Ui, app: &mut App) {
 // ---------------------------------------------------------------------------
 
 fn push_trigger_settings(app: &mut App) {
-    let r = flyhub_core::engine::daemon::apply_settings(app.trig.clone(), app.trig.enabled);
-    if let Err(e) = r {
-        app.notify(e, true);
-    }
+    // Never on the UI thread (a socket round trip froze the window), and never
+    // dropped: a job that is still running used to swallow the next change, so
+    // the engine kept the old settings and the rumble "disappeared". The worker
+    // always sends the newest value.
+    *app.trig_pending.lock().unwrap() = Some((app.trig.clone(), app.trig.enabled));
 }
 
 pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
@@ -693,10 +694,8 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
         "The trigger motors follow the game's rumble, shaped by how far you pull",
     ));
 
-    if app.trig_poll.elapsed() > Duration::from_millis(150) {
-        app.trig_stats = flyhub_core::engine::daemon::stats().ok();
-        app.trig_poll = Instant::now();
-    }
+    // Never ask the engine from here: the background poller already has it.
+    app.trig_stats = app.trig_live.lock().unwrap().clone();
     // Settings go to the engine a moment after the last slider move.
     if let Some(at) = app.trig_dirty_at {
         if at.elapsed() > Duration::from_millis(250) {
@@ -739,8 +738,10 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
             ];
             for (name, level, pull) in tests {
                 if theme::button(ui, running, name) {
-                    let r = flyhub_core::engine::daemon::test(level, if pull { 1500 } else { 4000 }, pull);
-                    if let Err(e) = r { app.notify(e, true); }
+                    app.bg("engine", move || {
+                        let r = flyhub_core::engine::daemon::test(level, if pull { 1500 } else { 4000 }, pull);
+                        Box::new(move |app: &mut App| if let Err(e) = r { app.notify(e, true); })
+                    });
                 }
             }
         });
@@ -995,11 +996,15 @@ pub fn light(ui: &mut egui::Ui, app: &mut App) {
     theme::card(ui, t("Цвет", "Colour"), |ui| {
         let mut c = app.light_colour;
         theme::row(ui, t("Цвет", "Colour"), None, |ui| { ui.color_edit_button_srgb(&mut c); });
+        let changed = c != app.light_colour;
         app.light_colour = c;
-        theme::slider_row(ui, t("Яркость", "Brightness"), None, &mut app.light_brightness, 1..=100);
-        // Colour and brightness are a preference, not just a transient: they
-        // are saved with every change (the file write is atomic).
-        app.save_prefs();
+        let mut b = app.light_brightness;
+        theme::slider_row(ui, t("Яркость", "Brightness"), None, &mut b, 1..=100);
+        if b != app.light_brightness || changed {
+            app.light_brightness = b;
+            // A preference, not a transient. Written only when it changes.
+            app.save_prefs();
+        }
         ui.add_space(6.0);
         let leds = app.pad_light.as_ref().map(|l| l.led_count as usize).unwrap_or(10);
         ui.horizontal(|ui| {
@@ -1073,7 +1078,7 @@ pub fn about(ui: &mut egui::Ui, app: &mut App) {
         ));
     });
     theme::card(ui, t("Устройства", "Devices"), |ui| {
-        for n in flyhub_core::hid::list_flydigi().unwrap_or_default() {
+        for n in &app.device_list {
             theme::row(ui, &n.product, Some(&format!("{:04x}:{:04x} · {}", n.vendor_id, n.product_id, n.path)), |_| {});
         }
     });

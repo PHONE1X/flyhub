@@ -79,6 +79,15 @@ pub struct App {
     pub trig_stats: Option<flyhub_core::engine::daemon::TriggerStats>,
     pub trig_dirty_at: Option<Instant>,
     pub trig_poll: Instant,
+    /// Latest stats from a background poller. Asking the engine from `update`
+    /// meant a 3 s socket timeout on the UI thread whenever the engine was busy
+    /// writing to a congested pad — the window then showed "not responding".
+    pub trig_live: std::sync::Arc<std::sync::Mutex<Option<flyhub_core::engine::daemon::TriggerStats>>>,
+    /// Device list, refreshed by the poller: enumerating HID on the UI thread
+    /// took milliseconds per frame.
+    pub device_list: Vec<flyhub_core::hid::HidNode>,
+    /// Newest trigger settings waiting to be sent; the worker coalesces them.
+    pub trig_pending: std::sync::Arc<std::sync::Mutex<Option<(TriggerSettings, bool)>>>,
 
     pub remap: RemapSettings,
     pub remap_service: Option<std::sync::Arc<flyhub_core::service::PadService>>,
@@ -165,6 +174,29 @@ impl App {
         let prefs: Prefs = load_json("prefs.json");
         let remap: RemapSettings = load_json("remap.json");
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
+        let trig_live: std::sync::Arc<std::sync::Mutex<Option<flyhub_core::engine::daemon::TriggerStats>>> =
+            Default::default();
+        let trig_pending: std::sync::Arc<std::sync::Mutex<Option<(TriggerSettings, bool)>>> = Default::default();
+        {
+            let pending = trig_pending.clone();
+            std::thread::spawn(move || loop {
+                let next = pending.lock().unwrap().take();
+                match next {
+                    Some((s, enabled)) => {
+                        let _ = flyhub_core::engine::daemon::apply_settings(s, enabled);
+                    }
+                    None => std::thread::sleep(Duration::from_millis(120)),
+                }
+            });
+        }
+        {
+            let slot = trig_live.clone();
+            std::thread::spawn(move || loop {
+                let st = flyhub_core::engine::daemon::stats().ok();
+                *slot.lock().unwrap() = st;
+                std::thread::sleep(Duration::from_millis(250));
+            });
+        }
         let mut app = Self {
             ru: !prefs.lang_en,
             page: Page::Controller,
@@ -192,6 +224,9 @@ impl App {
             dock_spark_fix: true,
             trig: flyhub_core::engine::daemon::load_settings(),
             trig_stats: None,
+            trig_live,
+            device_list: Vec::new(),
+            trig_pending,
             trig_dirty_at: None,
             trig_poll: Instant::now() - Duration::from_secs(10),
             remap,
@@ -240,11 +275,36 @@ impl App {
         let tx = self.bg_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let apply = {
-                let _g = HW.lock().unwrap_or_else(|e| e.into_inner());
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                    .unwrap_or_else(|_| Box::new(|app: &mut App| app.notify("internal error", true)))
+            // Never wait on the hardware lock forever: one stuck pad operation
+            // used to freeze every later job, so settings silently stopped
+            // applying. Jobs give up after a few seconds and say so.
+            let mut guard = None;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                match HW.try_lock() {
+                    Ok(g) => {
+                        guard = Some(g);
+                        break;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        guard = Some(e.into_inner());
+                        break;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+            let Some(_g) = guard else {
+                let _ = tx.send(Box::new(|app: &mut App| {
+                    app.busy.remove(key);
+                    app.notify(if app.ru { "Пад занят — повтори" } else { "Pad busy, try again" }, true);
+                }));
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                return;
             };
+            let apply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| Box::new(|app: &mut App| app.notify("internal error", true)));
             let _ = tx.send(Box::new(move |app: &mut App| {
                 app.busy.remove(key);
                 apply(app);
@@ -305,6 +365,7 @@ impl App {
                 let was = app.pad_online;
                 app.pad_online = pad_online;
                 app.dock_online = dock_online;
+                app.device_list = nodes.clone();
                 if !pad_online {
                     app.pad_status = None;
                     app.active_slot = None;
