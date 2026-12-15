@@ -748,7 +748,7 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
     if let Some(st)=observed {
         let v=&st.stats;
         theme::hint(ui,&format!("{}: {} · LT/RT={} · frames={} · {}",
-            t("Вибрация игры","Game rumble"),v.source_ok,v.triggers_ok,v.frames,v.source));
+            t("Источник готов","Source ready"),v.source_ok,v.triggers_ok,v.frames,v.source));
         if let Some(e)=&v.last_error {theme::hint(ui,e);}
     }
     if app.trig.auto && app.trig.enabled && app.trig.adaptive {
@@ -773,9 +773,60 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
     }
 
     theme::card(ui, t("Что сейчас происходит", "Live"), |ui| {
-        let (f, pos, events) = app.trig_stats.as_ref()
-            .map(|s| (s.stats.last_frame, s.stats.pos, s.stats.events))
-            .unwrap_or(([0; 4], [0; 2], 0));
+        let Some(st) = app.trig_stats.as_ref().filter(|_|running) else {
+            theme::hint(ui,t("Нет свежей телеметрии.", "No fresh telemetry."));
+            return;
+        };
+        let v = &st.stats;
+        let (f, pos, events) = (v.last_frame, v.pos, v.events);
+        let age = |ms: Option<u64>| ms.map(|x| format!("{x} ms")).unwrap_or_else(|| "—".into());
+        if v.rumble_api < 2 {
+            theme::hint(ui,t("Нет новых метрик. Обнови движок вместе с приложением.",
+                "Update the engine alongside the app for the new telemetry."));
+        } else {
+            theme::hint(ui,&format!("{} {:?} · {} · FF16 {:?}",
+                t("Последний вход игры", "Last game input"),v.game,age(v.game_age_ms),v.kernel_u16));
+            if v.game==[0,0] && v.game_nonzero_age_ms.is_some_and(|x|x<=3000) {
+                theme::hint(ui,&format!("{} {:?} · {}",
+                    t("Последний ненулевой вход","Last nonzero input"),v.game_nonzero,age(v.game_nonzero_age_ms)));
+            }
+            if v.synthetic {
+                theme::hint(ui,t("Сейчас работает тест. Метры LT/RT показывают физическое нажатие.",
+                    "Synthetic test active. Pull meters show physical LT/RT."));
+            } else if v.game_age_ms.is_some_and(|x| x<=3000) {
+                let peak=v.game[0].max(v.game[1]);
+                if (1..=8).contains(&peak) {
+                    theme::hint(ui,t("Слабый вход 1–8/255. Сравни тест 8 с игрой.",
+                        "Weak input 1–8/255. Compare with test 8."));
+                }
+                if peak==0 && v.kernel_u16.is_some_and(|x|x!=[0,0]){
+                    theme::hint(ui,t("FF меньше шага 8 бит. После сдвига вход 0.",
+                        "FF below one 8-bit step. Quantized to zero."));
+                }
+                if st.enabled && !st.settings.auto && peak>0 && peak<st.settings.floor {
+                    theme::hint(ui,t("Вход ниже ручного порога.", "Input below manual floor."));
+                }
+            } else {
+                theme::hint(ui,t("Нет свежего rumble от игры.", "No recent game rumble."));
+            }
+            if v.writer_age_ms.is_none_or(|x|x>750){
+                theme::hint(ui,t("Нет свежего такта отправки.", "Writer heartbeat stale."));
+            }
+            if st.enabled {
+                theme::hint(ui,&format!("{} {:?} · {}",
+                    t("Запрос до фильтра времени", "Request before duty"),v.requested,age(v.writer_age_ms)));
+            } else {
+                theme::hint(ui,t("Заводской: команда движка не измеряет вибрацию прошивки.",
+                    "Factory: engine output does not measure firmware rumble."));
+            }
+            theme::hint(ui,&format!("{} {:?} · {} · {} {}",
+                t("Последний LT/RT ≠ 0", "Last nonzero LT/RT"),v.last_effect,age(v.effect_age_ms),
+                t("Ошибок записи:", "Write errors:"),v.write_errors));
+            if let Some(e)=&v.write_error {theme::hint(ui,e);}
+        }
+        theme::hint(ui,&format!("{} · {}",
+            t("Последний успешный HID 0x12, не датчики", "Last successful HID 0x12, not physical sensors"),
+            age(v.write_age_ms)));
         theme::meter(ui, t("Рукоять левая", "Grip left"), f[0]);
         theme::meter(ui, t("Рукоять правая", "Grip right"), f[1]);
         theme::meter(ui, t("Курок левый", "Trigger left"), f[2]);
@@ -792,7 +843,10 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
         ui.horizontal_wrapped(|ui| {
             let tests = [
                 (t("Тест: сильная, курки зажаты", "Test: strong, pulled"), 230u8, true),
-                (t("Тест: слабая, курки зажаты", "Test: light, pulled"), 90, true),
+                (t("Слабая: 2", "Weak: 2"), 2, true),
+                (t("Слабая: 8", "Weak: 8"), 8, true),
+                (t("Пик: 51", "Peak: 51"), 51, true),
+                (t("Тест: 90", "Test: 90"), 90, true),
                 (t("Тест: как в игре (зажми курки сам)", "Test: as in game (pull yourself)"), 200, false),
             ];
             for (name, level, pull) in tests {
@@ -805,7 +859,7 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
             }
         });
         theme::hint(ui, t(
-            "Тест идёт через твои настройки, как будто вибрирует игра. В третьем тесте 4 секунды — нажимай и отпускай курки и чувствуй, как меняется сила.",
+            "Тесты 2/8/51/90/230: по 1,5 с, нажатие до упора за 450 мс. «Как в игре»: 4 с, нажимай сам.",
             "Tests run through your settings as if a game were rumbling.",
         ));
     });
@@ -814,51 +868,52 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
         let mut changed = false;
         if !app.trig.enabled {
             theme::hint(ui, t(
-                "FlyHub не трогает курки: работает прошивка пада, как с завода. Рукояти вибрируют от игры как обычно.",
-                "FlyHub leaves the triggers alone: the pad's own firmware drives them.",
+                "Движок не подмешивает вибрацию. Для отдачи игре нужен прямой доступ к физическому паду. С ViGEm и HidHide он может быть скрыт.",
+                "No engine rumble. Games need the physical controller for stock rumble; HidHide may hide it.",
             ));
         } else if app.trig.auto {
             theme::hint(ui, t(
-                "Курки сами слушают игру: ровный гул (мотор, дождь) почти не чувствуется, а выстрел, удар, взрыв приходят резким толчком. Левый курок — от тяжёлого мотора, правый — от быстрого. Ничего настраивать не нужно.",
-                "The triggers follow what the game's rumble does: steady drone stays faint, shots and hits arrive as sharp kicks.",
+                "Слабый сигнал игры усиливается только для курков. Импульс на старте сильнее фона. Нулевой сигнал новый импульс не создаёт.",
+                "Weak signals are expanded for triggers only. A transient adds a short kick.",
             ));
-            changed |= theme::slider_row(ui, t("Сила", "Strength"), None, &mut app.trig.auto_strength, 0.4..=1.6);
-            // The five steps from the bench test: steady levels never rattle;
-            // the higher the step, the more an on/off swing does.
+            changed |= theme::slider_row(ui, t("Усиление отклика курков", "Trigger response"), None, &mut app.trig.auto_strength, 0.4..=1.6);
+            // Upper output bounds, not guaranteed motor strength.
             const STEPS: [u8; 5] = [70, 100, 130, 160, 200];
-            theme::row(ui, t("Сила курков", "Trigger level"), Some(t(
-                "Пять ступеней, как в тесте. Выше — сильнее, но резкие толчки сильнее дребезжат. 3 — золотая середина.",
-                "Five steps. Higher is stronger, but sharp kicks rattle more. 3 is the middle.",
+            theme::row(ui, t("Предел команды", "Output limit"), Some(t(
+                "Верхняя граница, не постоянная амплитуда. Начни с 130.",
+                "Upper bound, not a constant output. Start at 130.",
             )), |ui| {
-                for (k, v) in STEPS.iter().enumerate() {
+                for v in &STEPS {
                     let on = app.trig.trig_max == *v;
-                    if ui.selectable_label(on, format!("  {}  ", k + 1)).clicked() && !on {
+                    if ui.selectable_label(on, format!(" {v} ")).clicked() && !on {
                         app.trig.trig_max = *v;
                         changed = true;
                     }
                 }
             });
-            changed |= theme::slider_row(ui, t("Скважность (слабее)", "Duty cycle (softer)"), Some(t(
-                "Мотор курка не крутится ниже ~40 из 255, поэтому «тише» — это короче включение. 100% — ровно, 20–30% — редкие лёгкие толчки, 10% — почти незаметно.",
-                "The trigger motor does not turn below ~40/255, so quieter means shorter pulses. 100% steady, 20–30% light ticks, 10% barely there.",
+            changed |= theme::slider_row(ui, t("Доля активных тактов, %", "Active slots, %"), Some(t(
+                "100% — без пауз. 50% — через такт. Доля включения при длинном сигнале, не громкость.",
+                "Share of active slots on sustained signals. 100% continuous, 50% alternating.",
             )), &mut app.trig.trig_duty, 10..=100);
-            changed |= theme::slider_row(ui, t("Держать короткое нажатие, мс", "Hold a short tap, ms"), Some(t(
-                "Короткий клик по курку тоже даёт вибрацию, а не глотается.",
-                "A short tap still vibrates instead of being swallowed.",
+            changed |= theme::slider_row(ui, t("Минимум импульса игры, мс", "Hold a short tap, ms"), Some(t(
+                "Удерживает команду от начала эффекта. Для коротких сигналов выбери 90–250 мс. Отпускание в режиме по нажатию обрывает её.",
+                "Minimum from onset. Use 90–250 ms for short effects; release cancels in pressed modes.",
             )), &mut app.trig.trig_min_ms, 0..=250);
             let mut adaptive = app.trig.adaptive;
             theme::row(ui, t("Псевдоадаптивные курки", "Pseudo-adaptive triggers"), Some(t(
-                "Вкл — сила зависит от глубины нажатия, отпущенный курок молчит, на середине хода щелчок. Выкл — подмешивание по глубине выключено; «Авто при нажатии» по-прежнему требует нажатия.",
+                "Вкл — сила зависит от глубины нажатия, отпущенный курок молчит, точку щелчка можно выбрать ниже. Выкл — подмешивание по глубине выключено; «Авто при нажатии» по-прежнему требует нажатия.",
                 "On: strength follows the pull, released is silent, detent click. Off: no depth shaping. Pressed-only still requires a pull.",
             )), |ui| {
                 if theme::toggle(ui, &mut adaptive) { changed = true; }
             });
             app.trig.adaptive = adaptive;
             ui.add_space(6.0);
+            #[cfg(target_os = "linux")]
+            {
             let mut audio = app.trig.audio;
             theme::row(ui, t("Вибрация по звуку игры", "Rumble from game sound"), Some(t(
-                "Слушает только звук игры (не браузер, не Discord): удары, выстрелы, взрывы, шаги по камням идут в моторы и курки. Нужна, когда игра сама вибрирует слабо.",
-                "Listens to the game's own audio: hits, shots, blasts drive the motors.",
+                "Нужна служба аудио. Фильтр PipeWire эвристический: возможны другие потоки. Звук добавляется только к куркам.",
+                "Audio service required. Stream matching is heuristic. Triggers only.",
             )), |ui| {
                 if theme::toggle(ui, &mut audio) { changed = true; }
             });
@@ -866,7 +921,13 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
             if app.trig.audio {
                 changed |= theme::slider_row(ui, t("Сила от звука", "Sound strength"), None, &mut app.trig.audio_strength, 0.3..=2.0);
             }
+            }
         } else {
+        theme::row(ui, t("Подъём слабых уровней", "Expand weak signals"), Some(t(
+            "После порога и глубины. Для уровня 2 поставь порог 1. Ноль остаётся нулём.",
+            "After floor and depth. Set floor to 1 for level 2. Zero stays zero.")), |ui| {
+            if theme::toggle(ui, &mut app.trig.manual_lift) { changed=true; }
+        });
         changed |= theme::slider_row(ui, t("Общая сила", "Strength"), Some(t("Множитель для обоих курков.", "Multiplier for both.")), &mut app.trig.gain, 0.2..=2.5);
         changed |= theme::slider_row(ui, t("Сила при лёгком касании", "At a light touch"), Some(t("Какая доля вибрации, когда курок только тронут.", "Share when barely pulled.")), &mut app.trig.touch, 0.0..=1.0);
         changed |= theme::slider_row(ui, t("Полная сила с глубины", "Full at depth"), Some(t("0 — 255. Меньше — полная сила раньше.", "Lower reaches full sooner.")), &mut app.trig.full, 20..=255);
@@ -891,7 +952,16 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
             app.trig.click_always = always;
             changed |= theme::slider_row(ui, t("Глубина щелчка", "Click depth"), None, &mut app.trig.click_at, 30..=240);
             changed |= theme::slider_row(ui, t("Сила щелчка", "Click strength"), None, &mut app.trig.click_level, 40..=255);
-            changed |= theme::slider_row(ui, t("Длина щелчка, мс", "Click length, ms"), None, &mut app.trig.click_ms, 10..=120);
+            let mut duration=app.trig.click_hold_ms.max(app.trig.click_ms).clamp(70,250);
+            if theme::slider_row(ui,t("Длина щелчка, мс","Click length, ms"),None,&mut duration,70..=250){
+                app.trig.click_hold_ms=duration;
+                app.trig.click_ms=duration;
+                changed=true;
+            }
+            if app.trig.auto {
+                theme::hint(ui,t("Щелчок ограничен пределом команды. Для сравнения силы отключи его.",
+                    "Click is clipped by the output limit. Turn it off for a strength comparison."));
+            }
         }
         }
         if app.trig.enabled && !app.trig.auto {
@@ -1182,7 +1252,7 @@ pub fn motors(ui: &mut egui::Ui, app: &mut App) {
             let m = app.motors;
             app.bg_write(t("Отправлено", "Sent"), move || pad().and_then(|p| { p.rumble(m[0], m[1], m[2], m[3])?; std::thread::sleep(Duration::from_millis(700)); p.rumble(0, 0, 0, 0) }), |_| {});
         }
-        theme::hint(ui, t("Если курок молчит даже здесь на 255 — дело в моторе или прошивке, а не в настройках.", "If a trigger is silent here at 255, it is the motor, not the settings."));
+        theme::hint(ui, t("Прямой тест вне движка. Запускай без игры, в заводском режиме. Тишина не доказывает неисправность мотора.", "Direct test. Run in factory mode outside a game. Silence alone does not prove motor failure."));
     });
 }
 

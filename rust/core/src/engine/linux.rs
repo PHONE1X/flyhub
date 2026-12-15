@@ -59,6 +59,7 @@ fn probe_thread(shared: Arc<Shared>) {
                         }
                         let mut l = shared.levels.lock().unwrap();
                         l.set((strong >> 8) as u8, (weak >> 8) as u8);
+                        l.kernel_u16 = Some([strong, weak]);
                         drop(l);
                         shared.stats.lock().unwrap().events += 1;
                         shared.event_seq.fetch_add(1, Ordering::Relaxed);
@@ -312,4 +313,13 @@ extern "C" {
     fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+#[cfg(test)]
+#[test]
+fn kprobe_fields_and_quantization() {
+    assert_eq!(parse_line("... type=80 strong=2048 weak=65535"),Some((0x50, 2048, 65535)));
+    assert_eq!(parse_line("type=80 strong=1"),None);
+    assert_eq!(parse_line("type=80 weak=9 strong=65536"),None);
+    assert_eq!([0u16,255,256,512,2048,13056,65535].map(|x|(x>>8) as u8),[0,0,1,2,8,51,255]);
 }

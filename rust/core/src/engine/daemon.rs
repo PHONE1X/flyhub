@@ -252,9 +252,7 @@ pub fn stats() -> Result<TriggerStats, String> {
         // locking through it in an expression that outlives the statement is what
         // the borrow checker rejects.
         let shared: std::sync::Arc<crate::engine::Shared> = local();
-        let mut stats = shared.stats.lock().unwrap().clone();
-        stats.pos = *shared.pos.lock().unwrap();
-        stats.triggers_ok = shared.triggers_ok.load(Ordering::Relaxed);
+        let stats = shared.snapshot();
         let settings = shared.settings.lock().unwrap().clone();
         let enabled = shared.enabled.load(Ordering::Relaxed);
         Ok(TriggerStats {
@@ -395,12 +393,7 @@ pub fn run_service() -> Result<(), String> {
                     Ok(Request::Settings { settings, enabled }) =>
                         persist_received(&shared, &settings_path(), settings, enabled),
                     Ok(Request::Stats) => Reply::Stats {
-                        stats: {
-                            let mut st = shared.stats.lock().unwrap().clone();
-                            st.pos = *shared.pos.lock().unwrap();
-                            st.triggers_ok = shared.triggers_ok.load(Ordering::Relaxed);
-                            st
-                        },
+                        stats: shared.snapshot(),
                         settings: shared.settings.lock().unwrap().clone(),
                         enabled: shared.enabled.load(Ordering::Relaxed),
                     },

@@ -20,6 +20,8 @@ pub struct TriggerSettings {
     pub enabled: bool,
     /// Overall multiplier for both trigger motors.
     pub gain: f32,
+    /// Opt in after floor/depth/gain; no synthetic level for a zero output.
+    pub manual_lift: bool,
     /// How much of the opposite grip leaks into a trigger.
     pub cross: f32,
     /// Grip levels below this are ignored entirely.
@@ -70,9 +72,7 @@ pub struct TriggerSettings {
     /// Highest level the triggers get in auto mode. Steady levels do not rattle;
     /// on/off swings above ~130 do.
     pub trig_max: u8,
-    /// Share of the time the trigger motors are actually on, 10..100 %.
-    /// The motors do not turn below ~40, so "quieter" means shorter pulses,
-    /// not a lower level: 10 % is barely a tick, 100 % is continuous.
+    /// Share of link slots allowed on during a continuous request (10..100%).
     pub trig_duty: u8,
     /// A hit shorter than this is still held this long, so a tap is felt.
     pub trig_min_ms: u32,
@@ -85,6 +85,7 @@ impl Default for TriggerSettings {
         Self {
             enabled: true,
             gain: 1.0,
+            manual_lift: false,
             cross: 0.6,
             floor: 4,
             rest: 6,
@@ -164,6 +165,9 @@ impl TriggerSettings {
         let mut out = [l, r];
         for i in 0..2 {
             out[i] *= self.depth(pos[i]);
+            if self.manual_lift && out[i] > 0.0 {
+                out[i] = 42.0 + 213.0 * (out[i].min(255.0) / 255.0).sqrt();
+            }
             if click_active[i] {
                 out[i] = out[i].max(self.click_level as f32);
             }
@@ -178,10 +182,12 @@ impl TriggerSettings {
 }
 
 /// Rising-edge detector for the detent. Keeps per-trigger state between frames.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Detent {
     armed: [bool; 2],
 }
+
+impl Default for Detent { fn default() -> Self { Self::new() } }
 
 impl Detent {
     pub fn new() -> Self {
@@ -193,7 +199,7 @@ impl Detent {
         if click_at == 0 {
             return false;
         }
-        if pos + 30 < click_at {
+        if pos <= click_at.saturating_sub(30) {
             self.armed[side] = true;
         } else if pos >= click_at && self.armed[side] && game_active {
             self.armed[side] = false;
