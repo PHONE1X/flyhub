@@ -70,15 +70,12 @@ fn start_platform_source(shared: Arc<Shared>) {
         let mut pad: Option<crate::proto::pad::PadHandle> = None;
         crate::engine::writer_loop(stats.clone(), stop, |bytes| {
             if pad.is_none() {
-                pad = crate::proto::pad::PadHandle::open().ok();
-                if let Some(p) = pad.as_ref() {
-                    let _ = p.assert_xinput();
-                }
+                pad = crate::proto::pad::PadHandle::open_wait(std::time::Duration::from_millis(300)).ok();
             }
-            match pad.as_ref() {
-                Some(p) => p.write_frame(bytes),
-                None => Err("pad not connected".into()),
-            }
+            let result = pad.as_ref().ok_or_else(|| "pad not connected".to_string())
+                .and_then(|p| p.write_frame(bytes));
+            if result.is_err() { pad = None; }
+            result
         });
     });
 }
@@ -100,66 +97,123 @@ pub fn settings_path() -> std::path::PathBuf {
     if cfg!(unix) {
         std::path::PathBuf::from("/var/lib/flyhub/triggers.json")
     } else {
-        let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-        std::path::PathBuf::from(base).join("FlyHub").join("triggers.json")
+        let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("AppData/Roaming")));
+        base.map(|p| p.join("FlyHub/triggers.json")).unwrap_or_default()
     }
 }
 
-pub fn load_settings() -> TriggerSettings {
-    // Prefer the user's own copy when the system one is unreadable (the GUI runs
-    // unprivileged, /var/lib is root's).
-    let candidates = [user_settings_path(), settings_path()];
-    for path in candidates {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(s) = serde_json::from_str(&text) {
-                return s;
-            }
-        }
-    }
-    TriggerSettings::default()
+fn legacy_path() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    dir.is_absolute().then(|| dir.join("flyhub/triggers.json"))
 }
 
 pub fn user_settings_path() -> std::path::PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            std::path::PathBuf::from(home).join(".config")
-        });
-    base.join("flyhub").join("triggers.json")
+    if cfg!(windows) { settings_path() } else { legacy_path().unwrap_or_default() }
 }
 
-pub fn save_user_settings(s: &TriggerSettings) {
-    let path = user_settings_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(path, text);
+fn read_one(path: &std::path::Path) -> Result<Option<TriggerSettings>, String> {
+    if !path.is_absolute() { return Err(format!("invalid trigger path: {path:?}")); }
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<TriggerSettings>(&bytes).map(Some)
+            .map_err(|e| format!("{path:?}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{path:?}: {e}")),
     }
 }
 
-pub fn apply_settings(settings: TriggerSettings, enabled: bool) -> Result<(), String> {
-    save_user_settings(&settings);
+pub fn try_load_user() -> Result<TriggerSettings, String> {
+    if let Some(s) = read_one(&user_settings_path())? { return Ok(s); }
+    #[cfg(unix)]
+    if let Some(s) = read_one(&settings_path())? { return Ok(s); }
+    #[cfg(windows)]
+    if std::env::var_os("FLYHUB_SETTINGS").is_none() {
+        if let Some(old) = legacy_path() {
+            if let Some(s) = read_one(&old)? { return Ok(s); }
+        }
+    }
+    Ok(TriggerSettings::default())
+}
+
+pub fn load_settings() -> TriggerSettings {
+    try_load_user().unwrap_or_else(|e| {
+        eprintln!("trigger settings: {e}");
+        TriggerSettings::default()
+    })
+}
+
+fn commit(path: &std::path::Path, value: &TriggerSettings) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if !path.is_absolute() { return Err(format!("invalid trigger path: {path:?}")); }
+    let dir = path.parent().ok_or("missing settings directory")?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    let tmp = dir.join(format!(".trigger-{}-{}-{}.tmp", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos(),
+        SEQ.fetch_add(1, Ordering::Relaxed)));
+    let mut f = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)
+        .map_err(|e| format!("{tmp:?}: {e}"))?;
+    let r = f.write_all(&bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = r.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{path:?}: {e}"));
+    }
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("{dir:?}: {e}"))?;
+    Ok(())
+}
+
+pub fn save_user_settings(s: &TriggerSettings) -> Result<(), String> {
+    commit(&user_settings_path(), s)
+}
+
+pub fn apply_settings(mut settings: TriggerSettings, enabled: bool) -> Result<(), String> {
+    static APPLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = APPLY.lock().map_err(|e| e.to_string())?;
+    settings.enabled = enabled;
+    save_user_settings(&settings)?;
     #[cfg(unix)]
     {
-        match request(&Request::Settings { settings: settings.clone(), enabled }) {
+        match request(&Request::Settings { settings, enabled }) {
             Ok(Reply::Ok { .. }) => Ok(()),
-            Ok(Reply::Error { message }) => Err(message),
-            Ok(Reply::Stats { .. }) => Ok(()),
-            Err(e) => {
-                // The service may not be installed; the settings are still saved
-                // for when it is. Say so rather than pretending.
-                Err(format!("saved, but the engine is not reachable: {e}"))
-            }
+            Ok(Reply::Error { message }) => Err(format!("local only: {message}")),
+            Ok(_) => Err("local only: unexpected reply".into()),
+            Err(e) => Err(format!("local only: {e}")),
         }
     }
     #[cfg(not(unix))]
     {
         let shared = local();
-        *shared.settings.lock().unwrap() = settings;
+        *shared.settings.lock().map_err(|e| e.to_string())? = settings;
         shared.enabled.store(enabled, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod persistence {
+    use super::*;
+    #[test]
+    fn replace_roundtrip_and_reject_bad_json() {
+        let d = std::env::temp_dir().join(format!("flyhub-check-{}-{:?}",std::process::id(),std::thread::current().id()));
+        std::fs::create_dir(&d).unwrap();
+        let p = d.join("settings.json");
+        assert!(read_one(&p).unwrap().is_none());
+        for v in [false,true] {
+            let s = TriggerSettings {enabled: true, auto:true, only_pressed:v, ..Default::default()};
+            commit(&p,&s).unwrap();
+            let r = read_one(&p).unwrap().unwrap();
+            assert!(r.enabled && r.auto && r.only_pressed==v);
+        }
+        std::fs::write(&p,b"{").unwrap();
+        assert!(read_one(&p).is_err());
+        assert!(commit(&d,&TriggerSettings::default()).is_err());
+        std::fs::remove_file(p).unwrap();
+        std::fs::remove_dir(d).unwrap();
     }
 }
 
@@ -198,7 +252,9 @@ pub fn stats() -> Result<TriggerStats, String> {
         // locking through it in an expression that outlives the statement is what
         // the borrow checker rejects.
         let shared: std::sync::Arc<crate::engine::Shared> = local();
-        let stats = shared.stats.lock().unwrap().clone();
+        let mut stats = shared.stats.lock().unwrap().clone();
+        stats.pos = *shared.pos.lock().unwrap();
+        stats.triggers_ok = shared.triggers_ok.load(Ordering::Relaxed);
         let settings = shared.settings.lock().unwrap().clone();
         let enabled = shared.enabled.load(Ordering::Relaxed);
         Ok(TriggerStats {
@@ -234,7 +290,7 @@ pub fn run_service() -> Result<(), String> {
     }
     let _ = std::fs::remove_file(&path);
 
-    let shared = Shared::new(load_settings());
+    let shared = Shared::new(read_one(&settings_path())?.unwrap_or_default());
     let stop = Arc::new(AtomicBool::new(false));
 
     let writer_shared = shared.clone();
@@ -247,8 +303,7 @@ pub fn run_service() -> Result<(), String> {
                 // time this is called, and a busy loop here burned a whole core.
                 match crate::proto::pad::PadHandle::open_wait(std::time::Duration::from_millis(300)) {
                     Ok(p) => {
-                        // Keep-XInput on every attach: a pad that woke up in
-                        // another mode is put right without a service restart.
+                        // Reopen only. Do not send a vendor mode switch.
                         writer_shared.stats.lock().unwrap().last_error =
                             Some(format!("pad {}", p.path()));
                         pad = Some(p);
@@ -277,35 +332,49 @@ pub fn run_service() -> Result<(), String> {
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        use std::sync::atomic::AtomicUsize;
+        static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) { CLIENTS.fetch_sub(1, Ordering::Relaxed); }
+        }
+        if CLIENTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |n| (n < 32).then_some(n + 1)).is_err() { continue; }
+        let permit = Permit;
         let shared = shared.clone();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(match stream.try_clone() {
+        let _ = std::thread::Builder::new().name("engine-client".into()).spawn(move || {
+            use std::io::Read;
+            let _permit = permit;
+            let timeout = Some(std::time::Duration::from_secs(5));
+            if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() { return; }
+            let mut reader = BufReader::new(match stream.try_clone() {
                 Ok(s) => s,
                 Err(_) => return,
             });
             let mut out = stream;
-            for line in reader.lines() {
-                let Ok(line) = line else { return };
+            loop {
+                let mut line = String::new();
+                if reader.by_ref().take(16384).read_line(&mut line).is_err() || !line.ends_with('\n') { return; }
                 let reply = match serde_json::from_str::<Request>(&line) {
                     Ok(Request::Ping) => Reply::Ok { message: "pong".into() },
-                    Ok(Request::Settings { settings, enabled }) => {
-                        *shared.settings.lock().unwrap() = settings.clone();
-                        shared.enabled.store(enabled, Ordering::Relaxed);
-                        // The service also persists, so the settings outlive a
-                        // UI that never runs again.
-                        let path = settings_path();
-                        if let Some(dir) = path.parent() {
-                            let _ = std::fs::create_dir_all(dir);
+                    Ok(Request::Settings { mut settings, enabled }) => {
+                        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                        settings.enabled = enabled;
+                        match commit(&settings_path(), &settings) {
+                            Ok(()) => {
+                                *shared.settings.lock().unwrap() = settings;
+                                shared.enabled.store(enabled, Ordering::Relaxed);
+                                Reply::Ok { message: "settings applied".into() }
+                            }
+                            Err(message) => Reply::Error { message },
                         }
-                        if let Ok(text) = serde_json::to_string_pretty(&settings) {
-                            let _ = std::fs::write(path, text);
-                        }
-                        Reply::Ok { message: "settings applied".into() }
                     }
                     Ok(Request::Stats) => Reply::Stats {
                         stats: {
                             let mut st = shared.stats.lock().unwrap().clone();
                             st.pos = *shared.pos.lock().unwrap();
+                            st.triggers_ok = shared.triggers_ok.load(Ordering::Relaxed);
                             st
                         },
                         settings: shared.settings.lock().unwrap().clone(),
@@ -362,6 +431,7 @@ pub fn request(req: &Request) -> Result<Reply, String> {
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .ok();
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(3))).map_err(|e| e.to_string())?;
     let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     writeln!(stream, "{line}").map_err(|e| e.to_string())?;
     let mut out = String::new();

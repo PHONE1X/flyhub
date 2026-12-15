@@ -47,15 +47,20 @@ pub fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
         return;
     }
 
-    if let Ok(i) = pad.get_user_index() {
-        crate::input::windows::VIRTUAL_INDEX.store(i, Ordering::Relaxed);
-    }
+    let Ok(i) = pad.get_user_index() else {
+        shared.stats.lock().unwrap().last_error = Some("unknown virtual XInput index".into());
+        let _ = pad.unplug();
+        return;
+    };
+    crate::input::windows::VIRTUAL_INDEX.store(i, Ordering::Relaxed);
 
     // Rumble arrives as a notification the crate polls; `spawn_thread` is the
     // supported way to wait for those without blocking the input loop.
     let request = match pad.request_notification() {
         Ok(r) => r,
         Err(e) => {
+            crate::input::windows::VIRTUAL_INDEX.store(u32::MAX, Ordering::Relaxed);
+            let _ = pad.unplug();
             shared.stats.lock().unwrap().last_error =
                 Some(format!("the rumble channel could not be opened: {e}"));
             return;
@@ -75,6 +80,7 @@ pub fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
             .lock()
             .unwrap()
             .set(note.large_motor, note.small_motor);
+        levels.event_seq.fetch_add(1, Ordering::Relaxed);
         levels.stats.lock().unwrap().events += 1;
     });
 
@@ -91,7 +97,15 @@ pub fn run(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
             state.left_trigger = p.left_trigger;
             state.right_trigger = p.right_trigger;
             *shared.pos.lock().unwrap() = [p.left_trigger, p.right_trigger];
-            let _ = pad.update(&state);
+            shared.triggers_ok.store(true, Ordering::Relaxed);
+        } else {
+            *shared.pos.lock().unwrap() = [0, 0];
+            shared.triggers_ok.store(false, Ordering::Relaxed);
+            state = XGamepad::default();
+        }
+        if let Err(e) = pad.update(&state) {
+            shared.stats.lock().unwrap().last_error = Some(format!("ViGEm update: {e}"));
+            std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(Duration::from_millis(4));
     }

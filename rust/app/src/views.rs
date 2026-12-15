@@ -161,9 +161,6 @@ pub fn controller(ui: &mut egui::Ui, app: &mut App) {
                     p.rumble(0, 0, 0, 0)
                 }), |_| {});
             }
-            if theme::button(ui, online, t("Вернуть режим XInput", "Re-assert XInput")) {
-                app.bg_write(t("Режим XInput подтверждён", "XInput asserted"), || pad().and_then(|p| p.assert_xinput().map(|_| ())), |_| {});
-            }
         });
     });
 
@@ -202,11 +199,14 @@ fn load_profiles(app: &mut App) {
                 let blob = match blob {
                     Ok(b) => b,
                     Err(e) => {
-                        let _ = p.apply_profile(active);
+                        p.apply_profile(active)?;
                         return Err(e);
                     }
                 };
-                out.push(Profile::from_blob(slot as usize, blob)?);
+                match Profile::from_blob(slot as usize, blob) {
+                    Ok(profile) => out.push(profile),
+                    Err(e) => { p.apply_profile(active)?; return Err(e); }
+                }
             }
             p.apply_profile(active)?;
             Ok(out)
@@ -242,7 +242,11 @@ pub fn library_load(name: &str) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     if blob.len() != 840 {
         return Err(format!("profile «{name}» is damaged ({} bytes)", blob.len()));
     }
-    Ok((blob, e.macros.map(|m| unhex(&m))))
+    let macros=e.macros.map(|m| unhex(&m));
+    if macros.as_ref().is_some_and(|m|m.len()!=1660) {
+        return Err("unsupported macro store".into());
+    }
+    Ok((blob, macros))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -257,7 +261,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect()
+    if s.len()%2!=0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {return vec![]}
+    (0..s.len()/2).map(|i| u8::from_str_radix(&s[i*2..i*2+2],16).unwrap()).collect()
 }
 
 fn library_list() -> Vec<String> {
@@ -370,14 +375,19 @@ pub fn profiles(ui: &mut egui::Ui, app: &mut App) {
                             let text = std::fs::read_to_string(crate::library_dir().join(format!("{name}.json"))).map_err(|e| e.to_string())?;
                             let e: LibraryEntry = serde_json::from_str(&text).map_err(|e| e.to_string())?;
                             let mut blob = unhex(&e.mapping);
+                            if blob.len()!=profile::BLOB_LEN {return Err("invalid profile size".into());}
                             // keep the slot's own title
                             if let Some(old) = &old_title {
                                 blob[profile::OFF_TITLE..profile::OFF_TITLE + 20].copy_from_slice(old);
                             }
+                            let macros = e.macros.map(|m| unhex(&m));
+                            if macros.as_ref().is_some_and(|m|m.len()!=1660) {
+                                return Err("unsupported macro store".into());
+                            }
                             let p = pad()?;
                             p.write_profile(slot, &blob)?;
-                            if let Some(m) = e.macros {
-                                p.write_blob_packets(173, &[slot], 174, &unhex(&m))?;
+                            if let Some(m) = macros {
+                                p.write_blob_packets(173, &[slot], 174, &m)?;
                             }
                             p.apply_profile(slot)?;
                             std::thread::sleep(Duration::from_millis(120));
@@ -678,12 +688,11 @@ pub fn buttons(ui: &mut egui::Ui, app: &mut App) {
 // Triggers
 // ---------------------------------------------------------------------------
 
-fn push_trigger_settings(app: &mut App) {
-    // Never on the UI thread (a socket round trip froze the window), and never
-    // dropped: a job that is still running used to swallow the next change, so
-    // the engine kept the old settings and the rumble "disappeared". The worker
-    // always sends the newest value.
-    *app.trig_pending.lock().unwrap() = Some((app.trig.clone(), app.trig.enabled));
+pub fn push_trigger_settings(app: &mut App) {
+    app.trig_dirty_at = None;
+    if !app.trig_tx.as_ref().is_some_and(|tx| tx.send(app.trig.clone()).is_ok()) {
+        app.notify("Trigger writer stopped", true);
+    }
 }
 
 pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
@@ -696,10 +705,13 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
 
     // Never ask the engine from here: the background poller already has it.
     app.trig_stats = app.trig_live.lock().unwrap().clone();
-    // Settings go to the engine a moment after the last slider move.
-    if let Some(at) = app.trig_dirty_at {
-        if at.elapsed() > Duration::from_millis(250) {
-            app.trig_dirty_at = None;
+    let err = app.trig_err.lock().unwrap().clone();
+    let mismatch = app.trig_stats.as_ref().is_some_and(|s| s.running && (
+        s.enabled != app.trig.enabled || s.settings.only_pressed != app.trig.only_pressed
+        || s.settings.auto != app.trig.auto));
+    if err.is_some() || mismatch {
+        theme::hint(ui, &err.unwrap_or_else(|| t("Режим службы отличается", "Engine mode differs").into()));
+        if theme::button(ui, true, t("Применить ещё раз", "Apply again")) {
             push_trigger_settings(app);
         }
     }
@@ -725,6 +737,9 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
         theme::meter(ui, t("Курок левый", "Trigger left"), f[2]);
         theme::meter(ui, t("Курок правый", "Trigger right"), f[3]);
         ui.add_space(4.0);
+        if app.trig_stats.as_ref().is_some_and(|s| s.running && !s.stats.triggers_ok) {
+            theme::hint(ui,t("Нет данных LT/RT: проверь evdev/XInput.", "No LT/RT source: check evdev/XInput."));
+        }
         theme::meter(ui, t("Нажатие LT", "LT pull"), pos[0]);
         theme::meter(ui, t("Нажатие RT", "RT pull"), pos[1]);
         ui.add_space(4.0);
@@ -769,7 +784,7 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
                     app.trig.enabled = k != 3;
                     app.trig.auto = k <= 1;
                     app.trig.only_pressed = k == 1;
-                    changed = true;
+                    push_trigger_settings(app);
                 }
             }
         });
@@ -957,14 +972,72 @@ pub fn gyro(ui: &mut egui::Ui, app: &mut App) {
     crate::views::native_gyro_card(ui, app);
 }
 
-/// Placeholder until the native mode lands; replaced by native.rs.
 pub fn native_gyro_card(ui: &mut egui::Ui, app: &mut App) {
     let ru = app.ru;
     let t = move |a: &'static str, b: &'static str| if ru { a } else { b };
-    theme::card(ui, t("Как устроен гироскоп", "How the gyro works"), |ui| {
+    theme::card(ui, t("Нативный гироскоп (реально в пространстве)", "Native gyro (real space)"), |ui| {
         theme::hint(ui, t(
-            "Гироскоп работает внутри самого пада: прошивка подмешивает наклон в правый стик (для шутеров) или левый (для гонок). Поэтому он работает в любой игре, на любом ПК и без FlyHub — настрой выше и нажми «Записать в пад».\n\nГироскоп как мышь (как в Steam Input) на этой прошивке невозможен без потери самого геймпада: сырые данные датчика пад отдаёт только в тестовом режиме, а он выключает XInput — игры перестают видеть пад. Проверено на железе.",
-            "The gyro runs inside the pad: firmware mixes tilt into a stick, so it works in every game with no software. Gyro-as-mouse needs the raw stream, which disables XInput on this firmware.",
+            "Отдельный режим от «гироскоп в паде → стик»: FlyHub читает настоящие датчики пада и превращает поворот в движение мыши и/или отдаёт DSU (127.0.0.1:26760) для эмуляторов. Стики, кнопки и курки остаются обычным XInput-падом.",
+            "Separate from the on-pad gyro→stick mode: FlyHub reads the real IMU and drives the mouse and/or a CemuHook DSU server (127.0.0.1:26760). Sticks, buttons and triggers stay normal XInput.",
+        ));
+        ui.add_space(6.0);
+        if !app.pad_online {
+            theme::gate(ui, t("Пад не подключён.", "Pad not connected."));
+            return;
+        }
+        let mgr = app.native_gyro_mgr.clone();
+        let st = mgr.status();
+        let mut cfg = app.native_gyro.clone();
+        let before = format!("{:?}", (cfg.mouse, cfg.dsu, cfg.sensitivity, cfg.use_toggle, cfg.player_space, cfg.invert_x, cfg.invert_y));
+        ui.horizontal(|ui| {
+            if st.running {
+                if theme::button(ui, true, t("Остановить нативный гироскоп", "Stop native gyro")) {
+                    mgr.stop();
+                }
+            } else if theme::primary(ui, true, t("Включить нативный гироскоп", "Start native gyro")) {
+                mgr.start_with(cfg.clone());
+            }
+            if st.running {
+                theme::stat(ui, t("Статус", "Status"), &st.text, if st.error.is_some() { theme::CLAY } else { theme::LIME });
+            }
+        });
+        if !st.running && st.error.is_none() && !st.text.is_empty() {
+            ui.label(egui::RichText::new(&st.text).size(12.5).color(theme::TXT2));
+        }
+        if let Some(e) = &st.error {
+            ui.label(egui::RichText::new(e).size(12.5).color(theme::CLAY));
+        }
+        ui.add_space(6.0);
+        let mut mouse = cfg.mouse;
+        theme::row(ui, t("Гироскоп → мышь", "Gyro → mouse"), Some(t("Поворот пада двигает курсор (прицел в игре).", "Pad rotation moves the pointer.")), |ui| {
+            if theme::toggle(ui, &mut mouse) { cfg.mouse = mouse; }
+        });
+        let mut dsu = cfg.dsu;
+        theme::row(ui, t("DSU для эмуляторов/игр", "DSU for emulators/games"), Some(t("CemuHook UDP 127.0.0.1:26760; в клиенте выбери DSU только для движения.", "CemuHook UDP 127.0.0.1:26760; use DSU for motion only.")), |ui| {
+            if theme::toggle(ui, &mut dsu) { cfg.dsu = dsu; }
+        });
+        theme::slider_row(ui, t("Чувствительность (пикс/градус)", "Sensitivity (px/degree)"), Some(t("Сколько пикселей мыши на один градус поворота.", "Mouse counts per degree.")), &mut cfg.sensitivity, 1.0..=60.0);
+        let mut toggle = cfg.use_toggle;
+        theme::row(ui, t("Включать кнопкой Turbo", "Toggle with Turbo"), Some(t("Выкл — гироскоп работает сразу после запуска режима. Вкл — нажми Turbo, чтобы включить/выключить.", "Off: gyro is active immediately. On: Turbo toggles it.")), |ui| {
+            if theme::toggle(ui, &mut toggle) { cfg.use_toggle = toggle; }
+        });
+        let mut player = cfg.player_space;
+        theme::row(ui, t("Пространство игрока", "Player space"), Some(t("Поворот вокруг вертикали комнаты, а не оси пада — удобнее при наклоне.", "Yaw around gravity instead of the pad axis.")), |ui| {
+            if theme::toggle(ui, &mut player) { cfg.player_space = player; }
+        });
+        ui.horizontal(|ui| {
+            let mut ix = cfg.invert_x; if ui.checkbox(&mut ix, t("Инверсия X", "Invert X")).changed() { cfg.invert_x = ix; }
+            let mut iy = cfg.invert_y; if ui.checkbox(&mut iy, t("Инверсия Y", "Invert Y")).changed() { cfg.invert_y = iy; }
+        });
+        let now = format!("{:?}", (cfg.mouse, cfg.dsu, cfg.sensitivity, cfg.use_toggle, cfg.player_space, cfg.invert_x, cfg.invert_y));
+        if now != before {
+            app.native_gyro = cfg.clone();
+            let _ = crate::save_json("native-gyro.json", &cfg);
+            mgr.update_config(cfg);
+        }
+        theme::hint(ui, t(
+            "Пока нативный режим активен, служба vader5-mode на паузе (она сбрасывает сырой поток раз в минуту). Останови режим перед выключением FlyHub — или просто закрой окно, FlyHub сам вернёт XInput.",
+            "While native mode is active the old vader5-mode unit is paused. Stopping the mode or closing FlyHub returns XInput.",
         ));
     });
 }
@@ -978,11 +1051,12 @@ pub fn light(ui: &mut egui::Ui, app: &mut App) {
     let t = move |a: &'static str, b: &'static str| if ru { a } else { b };
     theme::head(ui, t("Подсветка пада", "Ring light"), t("Кольцо на контроллере", "The ring on the controller"));
     if !app.pad_online { theme::gate(ui, t("Пад не подключён.", "Pad not connected.")); return; }
+    theme::hint(ui, t("Подсветка записывается в активный слот и сохраняется во флеш пада — переживёт сон и перезапуск.", "Lighting is written into the active slot and committed to the pad's flash — survives sleep and a restart."));
     if app.pad_light.is_none() && !app.is_busy("light") && !app.is_busy("write") && app.light_retry.elapsed() > Duration::from_secs(5) {
         app.light_retry = Instant::now();
         app.bg("light", || {
             let r = flyhub_core::service::read_pad_led();
-            Box::new(move |app: &mut App| if let Ok(l) = r { app.pad_light = Some(l); })
+            Box::new(move |app: &mut App| match r { Ok(l) => app.pad_light = Some(l), Err(e) => app.notify(e,true) })
         });
     }
     if let Some(l) = &app.pad_light {
@@ -1165,5 +1239,14 @@ fn hotkeys_card(ui: &mut egui::Ui, app: &mut App) {
         if let Err(e) = r {
             app.notify(e, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    #[test]
+    fn reject_invalid_hex_without_panicking() {
+        for s in ["1", "1Ж", "12zz"] { assert!(super::unhex(s).is_empty()); }
+        assert_eq!(super::unhex("02Ff"),vec![2,255]);
     }
 }

@@ -68,7 +68,9 @@ fn device_exists(name: &str) -> bool {
             0,
             std::ptr::null_mut(),
         );
-        handle != usize::MAX as isize && handle != -1
+        if handle == -1 { return false; }
+        CloseHandle(handle);
+        true
     }
 }
 
@@ -80,6 +82,7 @@ fn device_exists(_name: &str) -> bool {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
+    fn CloseHandle(handle: isize) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -141,6 +144,7 @@ fn depth_reader(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
                 std::thread::sleep(Duration::from_millis(4));
             }
             None => {
+                *shared.pos.lock().unwrap() = [0, 0];
                 shared.triggers_ok.store(false, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -156,8 +160,5 @@ fn depth_reader(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
 /// on Linux, and Windows has not been in front of the hardware yet. The first
 /// Windows user should check them with the app's trigger monitor.
 pub fn parse_pad_report(report: &[u8]) -> Option<(u8, u8)> {
-    if report.len() < 20 || report[0] != 0x5A {
-        return None;
-    }
-    Some((report[9], report[10]))
+    crate::proto::motion::parse(report).map(|r| (r.left_trigger, r.right_trigger))
 }

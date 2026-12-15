@@ -13,6 +13,9 @@ serde_json = "1"
 default = ["vigem"]
 vigem = ["dep:vigem-client"]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13"
+
 [target.'cfg(windows)'.dependencies]
 vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification"], optional = true }
 windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation"] }

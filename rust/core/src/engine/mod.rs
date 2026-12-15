@@ -101,6 +101,8 @@ pub struct Stats {
     pub last_frame: [u8; 4],
     /// Trigger depths as the engine last read them, 0..255.
     pub pos: [u8; 2],
+    #[serde(default)]
+    pub triggers_ok: bool,
     pub frames: u64,
     pub events: u64,
     pub source: String,
@@ -135,8 +137,8 @@ impl Shared {
             levels: Mutex::new(Levels::default()),
             pos: Mutex::new([0, 0]),
             triggers_ok: AtomicBool::new(false),
+            enabled: AtomicBool::new(settings.enabled),
             settings: Mutex::new(settings),
-            enabled: AtomicBool::new(true),
             stats: Mutex::new(Stats::default()),
             test: Mutex::new(None),
             test_start: Mutex::new(Instant::now()),
@@ -207,6 +209,11 @@ impl Composer {
         let k = s.auto_strength.clamp(0.2, 2.0);
         let mut out = [0.0f32; 2];
         for i in 0..2 {
+            if s.only_pressed && pos[i] < s.rest.max(1) {
+                self.smooth[i] = 0.0;
+                self.hold_until[i] = now;
+                continue;
+            }
             let o = 1 - i;
             // The grips carry the game's rumble as is; the triggers get a
             // texture of it — a pulse whose rate rises with the sustained level
@@ -315,6 +322,9 @@ impl Composer {
         // a detent you cannot feel is not a detent. Held for click_hold_ms so a
         // following frame with a lower level cannot cancel it.
         for side in 0..2 {
+            if settings.auto && settings.only_pressed && pos[side] < settings.rest.max(1) {
+                self.click_until[side] = None;
+            }
             let click_at = if settings.auto && !settings.adaptive { 0 } else { settings.click_at };
             if self.detent.update(side, pos[side], click_at, game_active || settings.click_always) {
                 self.click_until[side] =
@@ -438,6 +448,8 @@ where
                 }
                 Err(e) => {
                     shared.stats.lock().unwrap().last_error = Some(e);
+                    last = None;
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
@@ -449,6 +461,18 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_motor_tail_after_release_or_disconnect() {
+        let mut c = super::Composer::new();
+        let s = crate::proto::triggers::TriggerSettings {
+            auto:true, only_pressed:true, trig_duty:100, trig_min_ms:250, ..Default::default()
+        };
+        let t = std::time::Instant::now()+std::time::Duration::from_millis(50);
+        assert!(c.auto_frame(&s,255,255,[255,255],t).trig_l>0);
+        let f = c.auto_frame(&s,255,255,[0,255],t+std::time::Duration::from_millis(4));
+        assert_eq!(f.trig_l,0);
+        assert!(f.trig_r>0);
+    }
     #[test]
     fn auto_kicks_on_hits_and_calms_on_drone() {
         let s = crate::proto::triggers::TriggerSettings::default();

@@ -7,6 +7,7 @@
 pub mod engine;
 pub mod hid;
 pub mod input;
+pub mod native;
 pub mod output;
 pub mod proto;
 pub mod service;

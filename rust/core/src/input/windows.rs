@@ -61,7 +61,7 @@ pub struct EvdevPad {
 impl EvdevPad {
     pub fn open() -> Result<Self, String> {
         for index in 0..MAX_PADS {
-            if let Ok(()) = probe(index) {
+            if probe(index).is_ok() {
                 return Ok(Self { index, down: HashSet::new(), threshold: 128 });
             }
         }
@@ -74,14 +74,16 @@ impl EvdevPad {
 
     pub fn poll(&mut self) -> Edges {
         let mut edges = Edges::default();
-        let Ok(state) = state(self.index) else {
+        let Ok(state) = state(self.index).and_then(|s| if is_virtual(self.index) { Err("virtual".into()) } else { Ok(s) }) else {
+            edges.released.extend(self.down.drain());
+            if let Ok(next) = Self::open() { self.index = next.index; }
             return edges;
         };
         let g = state.gamepad;
         let mut seen: Vec<Button> = Vec::new();
         let bits = [
             (A, A), (B, B), (X, X), (Y, Y), (LB, LB), (RB, RB),
-            (START, START), (BACK, Button::Select as u16), // mapped below
+            (START, START), (BACK, BACK), // mapped below
             (LEFT_THUMB, LEFT_THUMB), (RIGHT_THUMB, RIGHT_THUMB),
             (DPAD_UP, DPAD_UP), (DPAD_DOWN, DPAD_DOWN),
             (DPAD_LEFT, DPAD_LEFT), (DPAD_RIGHT, DPAD_RIGHT),

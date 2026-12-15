@@ -12,6 +12,11 @@ the Flydigi CD2 charging dock. Linux and Windows, one window, no vendor cloud.
   hand its buttons to the system instead of to Steam or reWASD.
 - Per-motor rumble test, so a silent trigger motor can be told apart from a bad
   setting.
+- Ring lighting written into the active slot and committed to the pad flash
+  (command 166), so "off" survives sleep and a power cycle.
+- Native gyroscope mode: the real IMU stream (5A A5 EF) drives the mouse and/or
+  a loopback CemuHook DSU server (UDP 26760); the on-pad gyro→stick profile
+  mapping stays available for use without any software.
 
 **Charging dock (CD2)**
 - The four on-device switches: Power Display, Lighting Sync, Sleep While

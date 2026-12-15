@@ -71,6 +71,7 @@ fn config_mtime() -> Option<SystemTime> {
 }
 
 fn act(target: &Target) -> Result<u8, String> {
+    let _lock = flyhub_core::proto::pad::legacy_led::transaction_lock()?;
     let pad = PadHandle::open_wait(Duration::from_secs(1))?;
     match target {
         Target::Slot { slot } => {

@@ -18,3 +18,6 @@ SUBSYSTEM=="hidraw", ATTRS{idVendor}=="37d7", ATTRS{idProduct}=="6[0-9a-f][0-9a-
 
 # The engine's socket directory, so the GUI can connect when it runs as a user.
 SUBSYSTEM=="misc", KERNEL=="flyhub*", MODE="0666"
+
+# Virtual pointer for the native gyroscope mode (gyro -> mouse).
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

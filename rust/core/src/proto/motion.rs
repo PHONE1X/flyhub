@@ -1,11 +1,7 @@
 //! Motion: the pad's gyroscope and accelerometer, and the way games get them.
 //!
-//! The kernel's `xpad` driver decodes sticks and buttons and nothing else, so
-//! the IMU is only visible on the vendor interface — and only once the pad is in
-//! **test mode**, which is the "stay in XInput" frame with one more byte
-//! changed: payload `[01, 01, FF, FF, FF]` instead of `[00, FF, FF, FF, 14]`.
-//!
-//! The report that follows is 32 bytes and 375 Hz:
+//! Passive parser, not a mode setter. A supported report is shown below.
+//! Neither co-existence with XInput nor a fixed rate is assumed.
 //!
 //! ```text
 //! 0   5A
@@ -33,9 +29,8 @@
 //! a live capture: gyro reads roughly -1024..1535 at rest, accel Z sits at 4096
 //! with the pad flat, which is one g for this sensor.
 //!
-//! What games understand is a separate question, and DSU (UDP 26760, "Cemuhook")
-//! is the answer that needs no driver, no virtual device and no Switch mode:
-//! emulators, Cemu, Ryujinx and Steam's gyro all read it.
+//! DSU is a separate motion source for compatible clients; it is not an
+//! XInput extension or a guarantee of Steam Input support.
 
 use serde::{Deserialize, Serialize};
 
@@ -198,71 +193,18 @@ pub fn to_dsu(sample: Sample, settings: &MotionSettings, bias: &Sample) -> ([f32
     let mut gyro = [0.0f32; 3];
     let mut accel = [0.0f32; 3];
     for i in 0..3 {
-        let mut g = (sample.gyro[i] - bias.gyro[i]) as f32 * settings.gyro_scale;
+        let mut g = (f32::from(sample.gyro[i]) - f32::from(bias.gyro[i])) * settings.gyro_scale;
         if settings.invert[i] {
             g = -g;
         }
         gyro[i] = g.clamp(-settings.max_dps, settings.max_dps);
-        accel[i] = (sample.accel[i] - bias.accel[i]) as f32 / settings.accel_per_g.max(1.0);
+        accel[i] = (f32::from(sample.accel[i]) - f32::from(bias.accel[i])) / settings.accel_per_g.max(1.0);
     }
     (gyro, accel)
 }
 
-/// A DSU data packet: 16-byte header, motion, two touch points.
-pub fn dsu_data_packet(gyro: [f32; 3], accel: [f32; 3], connected: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(100);
-    push_header(&mut out, MSG_DATA);
-    out.push(0); // pad id
-    out.push(connected as u8);
-    out.extend_from_slice(&0u32.to_le_bytes()); // buttons
-    out.extend_from_slice(&[0x80, 0x80, 0x80, 0x80]); // sticks centred
-    out.push(0x08); // neutral d-pad
-    out.push(0); // left trigger
-    out.push(0); // right trigger
-    out.extend_from_slice(&0u16.to_le_bytes()); // touch 1 active + id
-    out.extend_from_slice(&[0; 4]); // touch 1 timestamps
-    for v in gyro {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in accel {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out.extend_from_slice(&[0, 0, 0, 0]);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&[0, 0, 0, 0]);
-    out.resize(100, 0);
-    out
-}
-
-fn push_header(out: &mut Vec<u8>, msg: u32) {
-    out.extend_from_slice(b"DSUS");
-    out.extend_from_slice(&DSU_VERSION.to_le_bytes());
-    out.extend_from_slice(&(msg as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // packet number
-    out.extend_from_slice(&0u32.to_le_bytes()); // CRC32, not checked by clients
-    out.extend_from_slice(&msg.to_le_bytes()); // client id slot
-}
-
-pub fn dsu_ports_packet() -> Vec<u8> {
-    let mut out = Vec::new();
-    push_header(&mut out, MSG_PORTS);
-    out.extend_from_slice(&0u32.to_le_bytes()); // slot
-    out.push(2); // pad id: 2 = a full pad
-    out.push(2); // model
-    out.push(1); // connection: USB
-    out.extend_from_slice(&[0; 6]); // MAC
-    out.push(0); // battery
-    out.push(0); // no more pads
-    out
-}
-
-pub fn dsu_version_packet() -> Vec<u8> {
-    let mut out = Vec::new();
-    push_header(&mut out, MSG_VERSION);
-    out.extend_from_slice(&DSU_VERSION.to_le_bytes());
-    out
-}
+mod dsu;
+pub use dsu::{dsu_data_packet,dsu_version_packet,dsu_ports_packet,Bridge,Publisher};
 
 #[cfg(test)]
 mod tests {

@@ -149,8 +149,9 @@ struct Engine {
 impl Engine {
     fn send(&mut self, strong: u8, weak: u8) {
         if self.stream.is_none() {
-            self.stream = std::os::unix::net::UnixStream::connect("/run/flyhub/engine.sock").ok();
+            self.stream = std::os::unix::net::UnixStream::connect(flyhub_core::engine::daemon::socket_path()).ok();
             if let Some(s) = &self.stream {
+                let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
                 let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
             }
         }
@@ -236,7 +237,8 @@ pub fn watch_loop() {
                 checked = Instant::now();
                 let (on, s) = engine_wants();
                 strength = s.clamp(0.2, 2.5);
-                if !on || !game_running() || game_streams() != serials {
+                if !on || !game_running() || game_streams() != serials || children.is_empty()
+                    || children.iter_mut().any(|c| !matches!(c.try_wait(), Ok(None))) {
                     break;
                 }
             }

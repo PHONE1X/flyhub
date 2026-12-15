@@ -52,7 +52,7 @@ fn probe_thread(shared: Arc<Shared>) {
         match std::fs::File::open(inst.join("trace_pipe")) {
             Ok(f) => {
                 for line in BufReader::new(f).lines() {
-                    let Ok(line) = line else { continue };
+                    let Ok(line) = line else { break };
                     if let Some((kind, strong, weak)) = parse_line(&line) {
                         if kind != 0x50 {
                             continue;
@@ -64,6 +64,8 @@ fn probe_thread(shared: Arc<Shared>) {
                         shared.event_seq.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                set_error(&shared, "trace_pipe EOF/read failure");
+                std::thread::sleep(Duration::from_secs(1));
             }
             Err(e) => {
                 set_error(&shared, format!("trace_pipe: {e}"));
@@ -115,15 +117,21 @@ fn parse_line(line: &str) -> Option<(u16, u16, u16)> {
 fn evdev_thread(shared: Arc<Shared>) {
     loop {
         match EvdevPad::find() {
-            Ok(pad) => {
-                shared.triggers_ok.store(true, Ordering::Relaxed);
+            Ok(mut pad) => {
                 // Ask the kernel for the current trigger values every 4 ms.
                 // Reading the event stream on a non-blocking fd treated "no
                 // data yet" as a failure, reopened the node and slept 2 s, so
                 // almost every pull was missed.
                 loop {
                     match pad.try_positions() {
-                        Some(p) => *shared.pos.lock().unwrap() = p,
+                        Some(p) => {
+                            *shared.pos.lock().unwrap() = p;
+                            shared.triggers_ok.store(true, Ordering::Relaxed);
+                            let mut st = shared.stats.lock().unwrap();
+                            if st.last_error.as_deref().map(|e| e.contains("evdev") || e.contains("controller not found")).unwrap_or(false) {
+                                st.last_error = None;
+                            }
+                        }
                         None => {
                             shared.triggers_ok.store(false, Ordering::Relaxed);
                             *shared.pos.lock().unwrap() = [0, 0];
@@ -136,8 +144,9 @@ fn evdev_thread(shared: Arc<Shared>) {
             }
             Err(e) => {
                 shared.triggers_ok.store(false, Ordering::Relaxed);
+                *shared.pos.lock().unwrap() = [0,0];
                 shared.stats.lock().unwrap().last_error = Some(e);
-                std::thread::sleep(Duration::from_secs(3));
+                std::thread::sleep(Duration::from_secs(1));
             }
         }
     }
@@ -159,6 +168,12 @@ fn parse_event(buf: &[u8]) -> Option<(u16, i32)> {
 
 struct EvdevPad {
     fd: i32,
+    /// Canonical sysfs path of the input device this fd belongs to. After the
+    /// pad sleeps or re-enumerates, ioctl on the old fd can keep returning the
+    /// last value forever; checking that the device still exists forces a
+    /// reopen of the new event node (otherwise only_pressed stays at pos 0).
+    sysfs: PathBuf,
+    last_check: std::time::Instant,
 }
 
 impl EvdevPad {
@@ -181,14 +196,22 @@ impl EvdevPad {
                 continue;
             }
             if let Ok(fd) = open_evdev(&format!("/dev/input/{name}")) {
-                return Ok(Self { fd });
+                let sysfs = std::fs::canonicalize(format!("/sys/class/input/{name}/device"))
+                    .unwrap_or_else(|_| PathBuf::from(format!("/sys/class/input/{name}")));
+                return Ok(Self { fd, sysfs, last_check: std::time::Instant::now() });
             }
         }
         Err("pad evdev node not found (is the controller plugged in?)".into())
     }
 
     /// None once the node is gone (pad slept or was unplugged).
-    fn try_positions(&self) -> Option<[u8; 2]> {
+    fn try_positions(&mut self) -> Option<[u8; 2]> {
+        if self.last_check.elapsed() >= Duration::from_millis(200) {
+            self.last_check = std::time::Instant::now();
+            if std::fs::canonicalize(&self.sysfs).is_err() {
+                return None;
+            }
+        }
         let mut out = [0u8; 2];
         for (i, code) in [0x02u16, 0x05u16].iter().enumerate() {
             let mut abs = AbsInfo::default();
@@ -197,8 +220,9 @@ impl EvdevPad {
             if rc != 0 {
                 return None;
             }
-            let span = (abs.maximum - abs.minimum).max(1);
-            out[i] = (((abs.value - abs.minimum) * 255 / span).clamp(0, 255)) as u8;
+            let span = i64::from(abs.maximum) - i64::from(abs.minimum);
+            if span <= 0 { return None; }
+            out[i] = ((i64::from(abs.value) - i64::from(abs.minimum)) * 255 / span).clamp(0, 255) as u8;
         }
         Some(out)
     }

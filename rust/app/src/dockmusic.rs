@@ -386,15 +386,6 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
     let live_a = live.clone();
     let off = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let off_w = off.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(400));
-        let now = load();
-        if !now.enabled {
-            off_w.store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-        *live_w.lock().unwrap() = now;
-    });
     let targets = sources();
     if std::env::var_os("FLYHUB_MUSIC_TRACE").is_some() {
         eprintln!("[flyhub-music] sources {targets:?}");
@@ -417,6 +408,16 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
     if outs.is_empty() {
         return Err("no audio source could be opened".into());
     }
+    let monitor = std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(400));
+        if off_w.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        let now = load();
+        if !now.enabled {
+            off_w.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        *live_w.lock().unwrap() = now;
+    });
     // Read each stream on its own thread into a shared per-source level.
     let levels: Vec<std::sync::Arc<std::sync::atomic::AtomicU32>> =
         (0..outs.len()).map(|_| std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0f32.to_bits()))).collect();
@@ -538,12 +539,17 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
 
     loop {
         std::thread::sleep(Duration::from_millis(10));
-        if off.load(std::sync::atomic::Ordering::Relaxed) {
+        let failed = writer.is_finished() || children.iter_mut().any(|c| !matches!(c.try_wait(), Ok(None)));
+        if failed || off.load(std::sync::atomic::Ordering::Relaxed) {
+            off.store(true, std::sync::atomic::Ordering::Relaxed);
             for c in &mut children {
                 let _ = c.kill();
+                let _ = c.wait();
             }
             running.store(false, std::sync::atomic::Ordering::Relaxed);
             let _ = writer.join();
+            let _ = monitor.join();
+            if failed { return Err("audio capture or dock writer stopped".into()); }
             return Ok(());
         }
         // Sensitivity is read live too, so the slider takes effect at once.

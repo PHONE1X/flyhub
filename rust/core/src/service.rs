@@ -300,13 +300,15 @@ mod tests {
 
 pub fn read_pad_led() -> Result<crate::proto::padled::PadLighting, String> {
     let pad = crate::proto::pad::PadHandle::open()?;
-    let blob = pad.read_blob(crate::proto::padled::CMD_READ, &[0, 20], 800, 20)?;
+    let blob = pad.current_led()?;
     crate::proto::padled::PadLighting::from_blob(&blob)
         .ok_or_else(|| "the pad returned a lighting blob this app cannot read".into())
 }
 
 pub fn write_pad_led(lighting: &crate::proto::padled::PadLighting) -> Result<(), String> {
+    // The GUI background job already holds the cooperative profile lock
+    // (main.rs bg() for key "write"); taking the same lock twice here would
+    // fail against ourselves.
     let pad = crate::proto::pad::PadHandle::open()?;
-    let blob = lighting.to_blob();
-    pad.write_blob(crate::proto::padled::CMD_WRITE_START as u8, &blob)
+    pad.apply_and_save_led(lighting)
 }

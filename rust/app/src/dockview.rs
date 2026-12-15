@@ -416,7 +416,17 @@ fn picture(brightness: u8, fix: bool, bg: u8) -> Result<DockKeep, String> {
         .add_filter("image", &["png", "jpg", "jpeg", "gif", "bmp", "webp"])
         .pick_file()
         .ok_or("файл не выбран")?;
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    use std::io::Read;
+    use image::ImageDecoder;
+    let mut bytes = vec![];
+    const MAX: u64 = 32 * 1024 * 1024;
+    std::fs::File::open(&path).map_err(|e| e.to_string())?.take(MAX + 1)
+        .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX { return Err("image exceeds 32 MiB".into()); }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(96 * 1024 * 1024);
     let (w, h) = (flyhub_core::proto::pad::CROP_WIDTH as u32, flyhub_core::proto::pad::CROP_HEIGHT as u32);
     let fit = |img: image::DynamicImage| -> Result<Vec<(u8, u8, u8)>, String> {
         // Letterbox into the sampling canvas instead of stretching.
@@ -430,20 +440,22 @@ fn picture(brightness: u8, fix: bool, bg: u8) -> Result<DockKeep, String> {
     let mut raw: Vec<Vec<(u8, u8, u8)>> = Vec::new();
     let mut period = 1u8;
     if is_gif {
-        let dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
-        let frames = dec.into_frames().collect_frames().map_err(|e| e.to_string())?;
-        if let Some(f) = frames.first() {
-            let (n, d) = f.delay().numer_denom_ms();
-            let ms = if d == 0 { 100 } else { n / d };
-            // The dock ticks every 20 ms per period unit.
-            period = ((ms / 20).clamp(1, 10)) as u8;
-        }
-        let step = (frames.len() / 200).max(1);
-        for f in frames.into_iter().step_by(step).take(200) {
+        let mut dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+        dec.set_limits(limits).map_err(|e| e.to_string())?;
+        for next in dec.into_frames().take(200) {
+            let f = next.map_err(|e| e.to_string())?;
+            if raw.is_empty() {
+                let (n,d) = f.delay().numer_denom_ms();
+                period = (n.checked_div(d).unwrap_or(100) / 20).clamp(1,10) as u8;
+            }
             raw.push(fit(image::DynamicImage::ImageRgba8(f.into_buffer()))?);
         }
+        if raw.is_empty() { return Err("empty GIF".into()); }
     } else {
-        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format().map_err(|e| e.to_string())?;
+        reader.limits(limits);
+        let img = reader.decode().map_err(|e| e.to_string())?;
         raw.push(fit(img)?);
     }
     if fix && raw.len() > 1 {
