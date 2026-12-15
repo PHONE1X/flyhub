@@ -15,6 +15,9 @@ mod frame_guard;
 #[cfg(test)]
 mod gyro_smoke;
 mod latest;
+mod trigger_writer;
+#[cfg(all(test, target_os = "linux"))]
+mod trigger_smoke;
 type DiskWrite = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 mod dockview;
 mod dockmusic;
@@ -87,12 +90,12 @@ pub struct App {
     /// Latest stats from a background poller. Asking the engine from `update`
     /// meant a 3 s socket timeout on the UI thread whenever the engine was busy
     /// writing to a congested pad — the window then showed "not responding".
-    pub trig_live: std::sync::Arc<std::sync::Mutex<Option<flyhub_core::engine::daemon::TriggerStats>>>,
+    trig_live: std::sync::Arc<std::sync::Mutex<Option<(Instant,Option<flyhub_core::engine::daemon::TriggerStats>)>>>,
     /// Device list, refreshed by the poller: enumerating HID on the UI thread
     /// took milliseconds per frame.
     pub device_list: Vec<flyhub_core::hid::HidNode>,
     /// Newest trigger settings waiting to be sent; the worker coalesces them.
-    trig_tx: latest::Latest<TriggerSettings>,
+    trig_tx: trigger_writer::Writer,
     disk: latest::Latest<DiskWrite>,
     watch: frame_guard::Watch,
     native_dirty: bool,
@@ -102,7 +105,7 @@ pub struct App {
     music: dockmusic::MusicCfg,
     live: Option<dockmusic::Live>,
     live_at: Instant,
-    trig_err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+
 
     pub remap: RemapSettings,
     pub remap_service: Option<std::sync::Arc<flyhub_core::service::PadService>>,
@@ -192,20 +195,13 @@ impl App {
         let prefs: Prefs = load_json("prefs.json");
         let remap: RemapSettings = load_json("remap.json");
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
-        let trig_live: std::sync::Arc<std::sync::Mutex<Option<flyhub_core::engine::daemon::TriggerStats>>> =
-            Default::default();
+        let trig_live = std::sync::Arc::new(std::sync::Mutex::new(None));
 
         let (trig, initial_error) = match flyhub_core::engine::daemon::try_load_user() {
             Ok(s) => (s, None),
             Err(e) => (TriggerSettings::default(), Some(e)),
         };
-        let trig_err = std::sync::Arc::new(std::sync::Mutex::new(initial_error));
-        let errors = trig_err.clone();
-        let trig_tx = latest::Latest::spawn("trigger-writer",done.clone(),move|_,next:&TriggerSettings|{
-            let result=flyhub_core::engine::daemon::apply_settings(next.clone(),next.enabled);
-            if let Err(e)=&result { life(&format!("triggers: {e}")); }
-            *errors.lock().unwrap_or_else(|e|e.into_inner())=result.err();
-        });
+        let trig_tx = trigger_writer::Writer::spawn(done.clone(), initial_error);
         let error_tx=bg_tx.clone();
         let disk=latest::Latest::spawn("settings-writer",done,move|key,job:&DiskWrite|{
             if let Err(e)=job(){
@@ -217,8 +213,9 @@ impl App {
         if !cfg!(test) {
             let slot = trig_live.clone();
             std::thread::spawn(move || loop {
+                let queried = Instant::now();
                 let st = flyhub_core::engine::daemon::stats().ok();
-                *slot.lock().unwrap_or_else(|e|e.into_inner()) = st;
+                *slot.lock().unwrap_or_else(|e|e.into_inner()) = Some((queried,st));
                 std::thread::sleep(Duration::from_millis(250));
             });
         }
@@ -256,7 +253,6 @@ impl App {
             warnings_enabled:battery::warnings_enabled(),
             profile_files:vec![], last_files:Instant::now()-Duration::from_secs(3),
             music:dockmusic::load(), live:None, live_at:Instant::now(),
-            trig_err,
             trig_dirty_at: None,
             trig_poll: Instant::now() - Duration::from_secs(10),
             remap,
@@ -474,6 +470,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.watch.note("on_exit".into());
         self.watch.stop();
         self.native_gyro_mgr.stop();
         if self.trig_dirty_at.is_some() { views::push_trigger_settings(self); }
@@ -484,7 +481,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.watch.stage(1);
         self.watch.focus(ctx.input(|i|i.focused && i.viewport().minimized!=Some(true)));
-        if !self.trig_tx.flush() || !self.disk.flush() {self.notify("Writer stopped",true)}
+        if ctx.input(|i|i.viewport().close_requested()) { self.watch.note("close_requested".into()); }
+        self.trig_tx.poll();
+        if let Ok(mut slot)=self.trig_live.try_lock(){
+            if let Some((at,st))=slot.take(){ self.trig_poll=at; self.trig_stats=st; }
+        }
+        if !self.disk.flush() {self.notify("Writer stopped",true)}
         if self.remap_dirty {
             self.remap_dirty=self.remap_service.as_ref().is_some_and(|s|!s.try_remap(self.remap.clone()));
         }
@@ -662,7 +664,12 @@ impl eframe::App for App {
                 });
             });
 
-        ctx.request_repaint_after(Duration::from_millis(if self.page == Page::Triggers || !self.busy.is_empty() || self.native_dirty {100} else {500}));
+        // Schedule periodic redraws only while focused: a hidden or occluded
+        // window must never get stuck in a blocking swap and miss Wayland pings.
+        let focused = ctx.input(|i| i.focused && i.viewport().minimized != Some(true));
+        if focused {
+            ctx.request_repaint_after(Duration::from_millis(if self.page == Page::Triggers || !self.busy.is_empty() || self.native_dirty {100} else {500}));
+        }
         self.watch.stage(0);
     }
 }
@@ -701,6 +708,16 @@ fn main() -> eframe::Result<()> {
         }
         eprintln!("{text}");
     }));
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str)==Some("--trigger-live") {
+        // Stats only. Never assert a live mode from the local fallback.
+        use flyhub_core::engine::daemon;
+        match daemon::request(&daemon::Request::Stats) {
+            Ok(raw @ daemon::Reply::Stats {..}) => println!("{}",serde_json::to_string(&raw).unwrap()),
+            other => {eprintln!("no live engine stats: {other:?}");std::process::exit(2);}
+        }
+        return Ok(());
+    }
     // Read local preferences only. No engine, USB, tracefs or background services.
     if args.first().map(String::as_str) == Some("--trigger-status") {
         match flyhub_core::engine::daemon::try_load_user() {
@@ -774,7 +791,14 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    // SwapInterval::DontWait: a hidden/occluded Wayland window stops receiving
+    // compositor frame callbacks, and a blocking swap froze the event loop long
+    // enough to miss xdg_wm_base pings -> Hyprland ANR dialog. Set
+    // FLYHUB_VSYNC=1 to restore blocking vsync for A/B diagnostics.
+    let vsync = std::env::var("FLYHUB_VSYNC").as_deref() == Ok("1");
+    life(&format!("renderer=glow vsync={vsync} wayland_env={} display_env={}",
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),std::env::var_os("DISPLAY").is_some()));
+    let options = eframe::NativeOptions { viewport, vsync, ..Default::default() };
     // A start/exit trace: without it a vanished window cannot be told from a
     // crash or a kill.
     let r = eframe::run_native(
@@ -788,7 +812,7 @@ fn main() -> eframe::Result<()> {
     );
     // Window has gone. Give both writers a single shared bounded grace
     // period. No join or I/O on the UI event loop, even on Exit.
-    let until=Instant::now()+Duration::from_millis(1500);
+    let until=Instant::now()+Duration::from_secs(8);
     for _ in 0..2 {
         if drained.recv_timeout(until.saturating_duration_since(Instant::now())).is_err() {
             life("writer grace expired or worker unavailable; verify last edit"); break;

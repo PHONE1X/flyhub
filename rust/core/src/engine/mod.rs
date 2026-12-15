@@ -399,6 +399,8 @@ where
 {
     let mut composer = Composer::new();
     let mut last: Option<Frame> = None;
+    let mut previous_mode=None;
+    let mut zero_attempts=0u8;
     let mut last_sent = Instant::now() - REFRESH;
     let mut last_seq = shared.event_seq.load(Ordering::Relaxed);
     // Whatever the last run left behind, stop it now: the pad keeps its last
@@ -417,14 +419,38 @@ where
         let now = Instant::now();
         // Factory mode: FlyHub leaves the pad alone so its own firmware drives
         // the triggers. One zero frame stops anything we started, then silence.
-        let stock = !shared.settings.lock().unwrap().enabled;
+        let mode = {
+            let s=shared.settings.lock().unwrap();
+            (s.enabled,s.auto,s.only_pressed,s.adaptive)
+        };
+        if previous_mode!=Some(mode) {
+            // Do not leak smoothing, click or accent state across modes.
+            composer=Composer::new();
+            previous_mode=Some(mode);
+        }
+        let stock=!mode.0;
         // A stuck level cannot buzz forever: the game's rumble goes silent in
         // `SILENCE` and the frame goes to zero here. (A process check was tried
         // and removed: it also silenced the app's own test button.)
         if stock {
-            if last.map(|l| l.trig_l != 0 || l.trig_r != 0).unwrap_or(false) {
-                let _ = send(&rumble_frame(0, 0, 0, 0));
-                last = Some(Frame::default());
+            if zero_attempts > 0 {
+                zero_attempts-=1;
+                match send(&rumble_frame(0,0,0,0)) {
+                    Ok(()) => {
+                        zero_attempts=0;
+                        last=Some(Frame::default());
+                        last_sent=Instant::now();
+                        let mut st=shared.stats.lock().unwrap();
+                        st.last_frame=[0;4]; st.frames+=1;
+                        if st.last_error.as_deref().is_some_and(|e|e.starts_with("factory zero failed:")) {
+                            st.last_error=None;
+                        }
+                    }
+                    Err(e)=>{
+                        shared.stats.lock().unwrap().last_error=Some(format!("factory zero failed: {e}"));
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
             continue;
@@ -440,6 +466,7 @@ where
         if must || ((changed || refresh_due) && now.duration_since(last_sent) >= gap) {
             match send(&rumble_frame(frame.grip_l, frame.grip_r, frame.trig_l, frame.trig_r)) {
                 Ok(()) => {
+                    zero_attempts=if frame.trig_l!=0 || frame.trig_r!=0 {3}else{0};
                     last = Some(frame);
                     last_sent = now;
                     let mut st = shared.stats.lock().unwrap();
@@ -575,5 +602,59 @@ mod tests {
         assert_eq!(f[9], sum);
         assert_eq!(f.len(), 33, "the pad takes a 33-byte report on hidraw");
         assert!(f[10..].iter().all(|b| *b == 0), "padding must stay zero");
+    }
+}
+
+#[cfg(test)]
+mod mode_regressions {
+    use super::*;
+    #[test]
+    fn four_modes_at_rest_and_one_sided_pull() {
+        for (enabled, auto, only_pressed, active) in [
+            (true,true,false,[true,true]),
+            (true,true,true,[false,true]),
+            (true,false,false,[false,true]),
+            (false,false,false,[false,false]),
+        ] {
+            let cfg=TriggerSettings{enabled,auto,only_pressed,adaptive:false,click_at:0,..Default::default()};
+            let shared=Shared::new(cfg);
+            *shared.pos.lock().unwrap()=[0,200];
+            shared.levels.lock().unwrap().set(200,200);
+            let mut c=Composer::new();
+            let f=c.compose(&shared,Instant::now()+Duration::from_millis(50));
+            assert_eq!([f.trig_l>0,f.trig_r>0],active);
+        }
+    }
+    #[test]
+    fn stock_transition_retries_failed_zero_updates_live_and_stops() {
+        let shared=Shared::new(TriggerSettings{auto:false, click_at:0,..Default::default()});
+        *shared.pos.lock().unwrap()=[200,200];
+        shared.levels.lock().unwrap().set(220,220);
+        let stop=Arc::new(AtomicBool::new(false));
+        let z=rumble_frame(0,0,0,0);
+        let mut calls=0;
+        let s=shared.clone();let end=stop.clone();
+        std::thread::spawn(move|| {
+            let start=Instant::now();
+            while start.elapsed()<Duration::from_secs(3) {
+                if s.stats.lock().unwrap().frames==2{break}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            end.store(true,Ordering::Relaxed);
+        });
+        writer_loop(shared.clone(),stop,|frame|{
+            calls+=1;
+            match calls {
+                1=>assert_eq!(frame,&z[..]),
+                2=>{assert_ne!(frame,&z[..]);shared.settings.lock().unwrap().enabled=false;},
+                3=>{assert_eq!(frame,&z[..]);return Err("offline".into());},
+                _=>assert_eq!(frame,&z[..]),
+            }
+            Ok(())
+        });
+        let st=shared.stats.lock().unwrap();
+        assert_eq!(calls,5); // startup, nonzero, failed clear, successful clear, shutdown
+        assert_eq!(st.frames,2);
+        assert_eq!(st.last_frame,[0;4]);
     }
 }

@@ -701,7 +701,10 @@ pub fn buttons(ui: &mut egui::Ui, app: &mut App) {
 
 pub fn push_trigger_settings(app: &mut App) {
     app.trig_dirty_at = None;
-    if !app.trig_tx.put("triggers",app.trig.clone()) {
+    let ok=app.trig_tx.submit(app.trig.clone());
+    app.watch.note(format!("trig submit rev={} ok={ok} enabled={} auto={} only_pressed={} adaptive={}",
+        app.trig_tx.id,app.trig.enabled,app.trig.auto,app.trig.only_pressed,app.trig.adaptive));
+    if !ok {
         app.notify("Trigger writer stopped", true);
     }
 }
@@ -714,24 +717,52 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
         "The trigger motors follow the game's rumble, shaped by how far you pull",
     ));
 
-    // Never ask the engine from here: the background poller already has it.
-    if let Ok(st)=app.trig_live.try_lock(){app.trig_stats=st.clone()}
-    let err=app.trig_err.try_lock().ok().and_then(|e|e.clone());
-    let mismatch = app.trig_stats.as_ref().is_some_and(|s| s.running && (
-        s.enabled != app.trig.enabled || s.settings.only_pressed != app.trig.only_pressed
-        || s.settings.auto != app.trig.auto));
-    if err.is_some() || mismatch {
-        theme::hint(ui, &err.unwrap_or_else(|| t("Режим службы отличается", "Engine mode differs").into()));
-        if theme::button(ui, true, t("Применить ещё раз", "Apply again")) {
-            push_trigger_settings(app);
+    use crate::trigger_writer::{self as tw,Status};
+    // Keep click targets in the same position while Live / error text changes.
+    let names = [
+        t("Авто", "Auto"),t("Авто при нажатии", "Auto, when pressed"),
+        t("Ручной", "Manual"),t("Заводской", "Factory"),
+    ];
+    let selected=tw::mode(&app.trig);
+    ui.horizontal_wrapped(|ui|{
+        for (k,name) in names.iter().enumerate(){
+            let response=ui.push_id(("trig-mode",k),|ui|
+                ui.selectable_label(k==selected,format!("  {name}  "))).inner;
+            #[cfg(all(test,target_os="linux"))]
+            crate::trigger_smoke::remember(k,response.rect);
+            if response.clicked() {
+                tw::select(&mut app.trig,k);
+                push_trigger_settings(app); // reapply even the selected button
+            }
         }
+    });
+    let state=app.trig_tx.status(&app.trig,app.trig_dirty_at.is_some(),app.trig_stats.as_ref(),app.trig_poll);
+    let observed=app.trig_stats.as_ref().filter(|s|s.running && app.trig_poll.elapsed()<Duration::from_secs(4));
+    let live=observed.map(|s|if s.enabled {names[tw::mode(&s.settings)]}else{names[3]}).unwrap_or("?");
+    theme::hint(ui,&format!("{}: {} · {}: {} · #{} {}",
+        t("Выбор","Selected"),names[tw::mode(&app.trig)],t("Движок","Engine"),live,
+        app.trig_tx.id,state.caption(ru)));
+    if let Some(e)=&app.trig_tx.error {theme::hint(ui,e);}
+    let running=observed.is_some();
+    let test_enabled=running && app.trig.enabled && matches!(state,Status::Verified|Status::Matches);
+    if let Some(st)=observed {
+        let v=&st.stats;
+        theme::hint(ui,&format!("{}: {} · LT/RT={} · frames={} · {}",
+            t("Вибрация игры","Game rumble"),v.source_ok,v.triggers_ok,v.frames,v.source));
+        if let Some(e)=&v.last_error {theme::hint(ui,e);}
     }
-
-    let running = app.trig_stats.as_ref().map(|s| s.running).unwrap_or(false);
+    if app.trig.auto && app.trig.enabled && app.trig.adaptive {
+        theme::hint(ui,t("Псевдоадаптивный режим тоже гасит отпущенный курок. Для сравнения выключи его.",
+            "Adaptive mode also silences released triggers. Disable it for comparison."));
+    }
+    if matches!(state,Status::Error|Status::Mismatch|Status::Offline)
+        && theme::button(ui,true,t("Применить ещё раз","Apply again")) {
+        push_trigger_settings(app);
+    }
     if !running {
         theme::gate(ui, t(
-            "Движок курков не запущен — ползунки и тесты ничего не сделают. В Linux он работает как системная служба flyhub-engine.",
-            "The trigger engine is not running; nothing here will act. On Linux it is the flyhub-engine service.",
+            "Нет свежих данных движка. В Linux проверь flyhub-engine. Локальная запись ещё не означает применение.",
+            "No fresh engine data. Verify flyhub-engine on Linux. Local writes alone do not confirm application.",
         ));
         if cfg!(target_os = "linux") && theme::primary(ui, true, t("Запустить движок (спросит пароль)", "Start engine (asks for password)")) {
             app.bg("start-engine",move||{
@@ -765,7 +796,7 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
                 (t("Тест: как в игре (зажми курки сам)", "Test: as in game (pull yourself)"), 200, false),
             ];
             for (name, level, pull) in tests {
-                if theme::button(ui, running, name) {
+                if theme::button(ui, test_enabled, name) {
                     app.bg("engine", move || {
                         let r = flyhub_core::engine::daemon::test(level, if pull { 1500 } else { 4000 }, pull);
                         Box::new(move |app: &mut App| if let Err(e) = r { app.notify(e, true); })
@@ -781,26 +812,6 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
 
     theme::card(ui, t("Настройки", "Settings"), |ui| {
         let mut changed = false;
-        // Four modes, one choice.
-        let mode = if !app.trig.enabled { 3 } else if !app.trig.auto { 2 } else if app.trig.only_pressed { 1 } else { 0 };
-        let names = [
-            t("Авто", "Auto"),
-            t("Авто при нажатии", "Auto, when pressed"),
-            t("Ручной", "Manual"),
-            t("Заводской", "Factory"),
-        ];
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(t("Режим", "Mode")).color(theme::TXT2));
-            ui.add_space(10.0);
-            for (k, name) in names.iter().enumerate() {
-                if ui.selectable_label(mode == k, format!("  {name}  ")).clicked() && mode != k {
-                    app.trig.enabled = k != 3;
-                    app.trig.auto = k <= 1;
-                    app.trig.only_pressed = k == 1;
-                    push_trigger_settings(app);
-                }
-            }
-        });
         if !app.trig.enabled {
             theme::hint(ui, t(
                 "FlyHub не трогает курки: работает прошивка пада, как с завода. Рукояти вибрируют от игры как обычно.",
@@ -837,8 +848,8 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
             )), &mut app.trig.trig_min_ms, 0..=250);
             let mut adaptive = app.trig.adaptive;
             theme::row(ui, t("Псевдоадаптивные курки", "Pseudo-adaptive triggers"), Some(t(
-                "Вкл — сила зависит от глубины нажатия, отпущенный курок молчит, на середине хода щелчок. Выкл — курки вибрируют вместе с игрой всегда, даже отпущенные.",
-                "On: strength follows the pull, released is silent, detent click. Off: triggers follow the game always.",
+                "Вкл — сила зависит от глубины нажатия, отпущенный курок молчит, на середине хода щелчок. Выкл — подмешивание по глубине выключено; «Авто при нажатии» по-прежнему требует нажатия.",
+                "On: strength follows the pull, released is silent, detent click. Off: no depth shaping. Pressed-only still requires a pull.",
             )), |ui| {
                 if theme::toggle(ui, &mut adaptive) { changed = true; }
             });

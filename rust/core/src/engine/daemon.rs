@@ -280,6 +280,41 @@ fn platform_name() -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
+fn persist_received(shared: &Shared, path: &std::path::Path, mut settings: TriggerSettings, enabled: bool) -> Reply {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    settings.enabled = enabled;
+    if let Err(message) = commit(path, &settings) { return Reply::Error { message }; }
+    let mut slot = shared.settings.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = settings;
+    shared.enabled.store(enabled, Ordering::Relaxed);
+    Reply::Ok { message: "settings applied".into() }
+}
+
+#[cfg(all(unix,test))]
+#[test]
+fn four_settings_wire_commit_load_and_reject_failed_commit() {
+    let dir = std::env::temp_dir().join(format!("fh-daemon-{}-{:?}",std::process::id(),std::thread::current().id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path=dir.join("engine.json");
+    let shared=Shared::new(TriggerSettings::default());
+    for (enabled,auto,only_pressed) in [(true,true,true),(false,false,false),(true,false,false),(true,true,false)] {
+        let expected=TriggerSettings{enabled,auto,only_pressed,..Default::default()};
+        let wire=serde_json::to_string(&Request::Settings{settings:expected.clone(),enabled}).unwrap();
+        let Request::Settings{settings,enabled}=serde_json::from_str(&wire).unwrap() else {panic!()};
+        assert!(matches!(persist_received(&shared,&path,settings,enabled),Reply::Ok{..}));
+        assert_eq!(read_one(&path).unwrap().unwrap(),expected);
+        assert_eq!(shared.enabled.load(Ordering::Relaxed),enabled);
+        assert_eq!(*shared.settings.lock().unwrap(),expected);
+        let invalid=TriggerSettings{enabled:!enabled,..Default::default()};
+        assert!(matches!(persist_received(&shared,&dir,invalid,!enabled),Reply::Error{..}));
+        assert_eq!(*shared.settings.lock().unwrap(),expected);
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(unix)]
 pub fn run_service() -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::AtomicBool;
@@ -357,19 +392,8 @@ pub fn run_service() -> Result<(), String> {
                 if reader.by_ref().take(16384).read_line(&mut line).is_err() || !line.ends_with('\n') { return; }
                 let reply = match serde_json::from_str::<Request>(&line) {
                     Ok(Request::Ping) => Reply::Ok { message: "pong".into() },
-                    Ok(Request::Settings { mut settings, enabled }) => {
-                        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-                        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-                        settings.enabled = enabled;
-                        match commit(&settings_path(), &settings) {
-                            Ok(()) => {
-                                *shared.settings.lock().unwrap() = settings;
-                                shared.enabled.store(enabled, Ordering::Relaxed);
-                                Reply::Ok { message: "settings applied".into() }
-                            }
-                            Err(message) => Reply::Error { message },
-                        }
-                    }
+                    Ok(Request::Settings { settings, enabled }) =>
+                        persist_received(&shared, &settings_path(), settings, enabled),
                     Ok(Request::Stats) => Reply::Stats {
                         stats: {
                             let mut st = shared.stats.lock().unwrap().clone();
@@ -430,14 +454,16 @@ pub fn request(req: &Request) -> Result<Reply, String> {
         .map_err(|e| format!("engine not running ({e})"))?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-        .ok();
+        .map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(3))).map_err(|e| e.to_string())?;
     let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     writeln!(stream, "{line}").map_err(|e| e.to_string())?;
     let mut out = String::new();
-    BufReader::new(stream)
+    use std::io::Read;
+    BufReader::new(stream).take(65_536)
         .read_line(&mut out)
         .map_err(|e| e.to_string())?;
+    if !out.ends_with('\n') {return Err("incomplete or oversized engine reply".into());}
     serde_json::from_str(&out).map_err(|e| format!("bad reply: {e}"))
 }
 
@@ -473,8 +499,10 @@ pub fn test(level: u8, ms: u32, pull: bool) -> Result<(), String> {
     #[cfg(not(unix))]
     {
         let shared = local();
+        let started=std::time::Instant::now();
+        *shared.test_start.lock().unwrap()=started;
         *shared.test.lock().unwrap() = Some((
-            std::time::Instant::now() + std::time::Duration::from_millis(ms as u64),
+            started + std::time::Duration::from_millis(ms as u64),
             level,
             pull,
         ));
