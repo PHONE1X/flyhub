@@ -4,7 +4,7 @@
 //! command 0x11 has bits `controller_data=1, raw=1`. The stream carries the
 //! gyroscope and accelerometer, so the host can turn rotation into real mouse
 //! movement and/or publish it as a Cemuhook DSU motion source (UDP 26760),
-//! while XInput stays the controller games already see.
+//! Do not assume XInput coexistence: check the exact firmware/transport.
 //!
 //! The gyro algorithm follows The Tux InVader's measured player/controller-space
 //! aiming: drift is calibrated only while the pad rests, gravity keeps the up
@@ -48,7 +48,7 @@ pub struct NativeGyroConfig {
 impl Default for NativeGyroConfig {
     fn default() -> Self {
         Self {
-            mouse: true,
+            mouse: false,
             dsu: true,
             sensitivity: 15.0,
             horizontal_scale: 1.0,
@@ -63,102 +63,28 @@ impl Default for NativeGyroConfig {
 }
 
 /// A snapshot of the native gyro worker for the UI.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NativeStatus {
+    #[serde(default)]
+    pub pulse: u64,
     pub running: bool,
     pub text: String,
     pub hz: f32,
     pub gyro_on: bool,
     pub dsu_clients: usize,
     pub error: Option<String>,
+    /// Latest raw-derived rates for the UI: dp/s and g.
+    #[serde(default)]
+    pub gyro_dps: [f32; 3],
+    #[serde(default)]
+    pub accel_g: [f32; 3],
 }
 
-#[derive(Clone)]
-pub struct NativeGyroManager {
-    active: Arc<AtomicBool>,
-    cancel: Arc<AtomicBool>,
-    status: Arc<Mutex<NativeStatus>>,
-    config: Arc<Mutex<NativeGyroConfig>>,
-    join: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
-}
+mod owner;
+mod lease;
+pub use owner::{NativeGyroManager, worker as worker_cli};
+pub use lease::{pending as recovery_pending, recover,reset_current,probe_current};
 
-impl Default for NativeGyroManager {
-    fn default() -> Self {
-        Self {
-            active: Arc::new(AtomicBool::new(false)),
-            cancel: Arc::new(AtomicBool::new(false)),
-            status: Arc::new(Mutex::new(NativeStatus::default())),
-            config: Arc::new(Mutex::new(NativeGyroConfig::default())),
-            join: Arc::new(Mutex::new(None)),
-        }
-    }
-}
-
-impl NativeGyroManager {
-    pub fn running(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-    pub fn status(&self) -> NativeStatus {
-        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-    pub fn update_config(&self, cfg: NativeGyroConfig) {
-        if let Ok(mut c) = self.config.lock() {
-            *c = cfg;
-        }
-    }
-    pub fn start_with(&self, cfg: NativeGyroConfig) {
-        self.update_config(cfg);
-        self.start();
-    }
-    pub fn start(&self) {
-        if self.active.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.cancel.store(false, Ordering::Release);
-        {
-            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-            *st = NativeStatus { running: true, text: "Запуск…".into(), ..Default::default() };
-        }
-        let cancel = self.cancel.clone();
-        let status = self.status.clone();
-        let config = self.config.clone();
-        let active = self.active.clone();
-        let handle = std::thread::Builder::new().name("native-gyro".into()).spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_native(config, status.clone(), cancel)
-            }));
-            let err = match result {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e),
-                Err(_) => Some("native gyro worker panic".to_string()),
-            };
-            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-            st.running = false;
-            st.gyro_on = false;
-            if let Some(e) = err {
-                st.error = Some(e.clone());
-                st.text = format!("Ошибка: {e}");
-            } else if st.error.is_none() {
-                st.text = "Остановлен".into();
-            }
-            active.store(false, Ordering::Release);
-        });
-        if let Ok(mut j) = self.join.lock() {
-            *j = handle.ok();
-        }
-    }
-    pub fn stop(&self) {
-        self.cancel.store(true, Ordering::Release);
-        let handle = self.join.lock().ok().and_then(|mut j| j.take());
-        if let Some(h) = handle {
-            if h.thread().id() != std::thread::current().id() {
-                let _ = h.join();
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Gyro aiming (controller/player space, resting-drift calibration)
 // ---------------------------------------------------------------------------
 
@@ -384,166 +310,81 @@ impl Mouse {
 }
 
 // ---------------------------------------------------------------------------
-// Linux service coordination
-// ---------------------------------------------------------------------------
-
-#[cfg(target_os = "linux")]
-fn stop_vader5_mode() -> bool {
-    // The old vader5-mode user unit re-sends the XInput mode frame every 60 s,
-    // which clears the raw-data bit. Pause it only while native gyro is active.
-    let active = std::process::Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", "vader5-mode.service"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if active {
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "stop", "vader5-mode.service"])
-            .status();
-    }
-    active
-}
-
-#[cfg(target_os = "linux")]
-fn restore_vader5_mode(was_active: bool) {
-    if was_active {
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "start", "vader5-mode.service"])
-            .status();
-    }
-}
-
-struct RawOffGuard<'a> {
-    pad: &'a PadHandle,
-}
-impl Drop for RawOffGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.pad.set_raw_data(false);
-    }
-}
-
-fn run_native(
-    config: Arc<Mutex<NativeGyroConfig>>,
-    status: Arc<Mutex<NativeStatus>>,
-    cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    let vader_mode_was = stop_vader5_mode();
-    let result = run_native_inner(config, status.clone(), cancel);
-    #[cfg(target_os = "linux")]
-    restore_vader5_mode(vader_mode_was);
-    result
-}
-
-fn run_native_inner(
-    config: Arc<Mutex<NativeGyroConfig>>,
-    status: Arc<Mutex<NativeStatus>>,
-    cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
-    let pad = PadHandle::open_wait(std::time::Duration::from_secs(2))?;
-    pad.set_raw_data(true)?;
-    let _raw_off = RawOffGuard { pad: &pad };
-
-    let mut mouse: Option<Mouse> = None;
-    let mut dsu: Option<Publisher> = None;
-    let mut dsu_wanted = false;
-    let mut dsu_error: Option<String> = None;
-    let mut aim = GyroAim::new();
-
-    let mut hz_count = 0u32;
-    let mut tick = Instant::now();
-    let mut last_report: Option<Instant> = None;
-    let mut last_keepalive = Instant::now();
-    let mut last_sample_at: Option<Instant> = None;
-    let mut gyro_on = false;
-    let mut seen = false;
-
+// Child only: no systemctl, no UI mutexes. Lease owns the full transaction.
+fn stream(
+    pad:&PadHandle, config:Arc<Mutex<NativeGyroConfig>>,
+    status:Arc<Mutex<NativeStatus>>, cancel:Arc<AtomicBool>,
+)-> Result<(),String>{
+    use std::time::Duration;
+    let started=Instant::now();
+    let mut tick=started;
+    let mut ui_tick=started;
+    let mut last=None::<Instant>;
+    let mut sent=started;
+    let mut motion=[0i32;2];
+    let mut hz_count=0u32;
+    let mut gyro_on=false;
+    let create_only=std::env::var("FLYHUB_GYRO_CREATE_ONLY").as_deref()==Ok("1");
+    let mut aim=GyroAim::new();
+    let mut mouse=None::<Mouse>;
+    let mut dsu=None::<Publisher>;
     while !cancel.load(Ordering::Acquire) {
-        let now = Instant::now();
-        let cfg = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-
-        if cfg.dsu && !dsu_wanted {
-            dsu_wanted = true;
-            match Publisher::open() {
-                Ok(p) => dsu = Some(p),
-                Err(e) => dsu_error = Some(e),
-            }
-        } else if !cfg.dsu && dsu_wanted {
-            dsu_wanted = false;
-            dsu = None;
+        let cfg=config.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        if !cfg.mouse && !cfg.dsu {break}
+        if cfg.dsu && dsu.is_none(){dsu=Some(Publisher::open()?)}
+        if !cfg.dsu {dsu=None}
+        if cfg.mouse && mouse.is_none(){mouse=Some(Mouse::new()?)}
+        if !cfg.mouse {mouse=None; motion=[0,0]}
+        let input=pad.read_input(20)?.filter(|r|r.has_motion);
+        if cancel.load(Ordering::Acquire) { break }
+        let now=Instant::now();
+        if now.duration_since(last.unwrap_or(started))>=Duration::from_secs(3){
+            return Err("нет полных EF 3 с; повторного raw-on не будет".into())
         }
-        if cfg.mouse && mouse.is_none() {
-            mouse = Some(Mouse::new()?);
+        let live=input.is_some() || last.is_some_and(|t|now.duration_since(t)<Duration::from_millis(250));
+        if let Some(d)=dsu.as_mut(){d.tick(live)?}
+        if let Some(input)=input {
+            let dt=last.map(|t|now.duration_since(t).as_secs_f32().clamp(0.0005,0.05)).unwrap_or(0.002);
+            last=Some(now);
+            hz_count=hz_count.saturating_add(1);
+            let (dx,dy,_,on)=aim.step(&input.sample,(input.extra2&2)!=0,dt,&cfg);
+            gyro_on=on;
+            if cfg.mouse && !create_only && on {
+                motion[0]=motion[0].saturating_add(dx);
+                motion[1]=motion[1].saturating_add(dy);
+            } else {motion=[0,0]}
+            if let Some(d)=dsu.as_mut(){ d.publish(input.sample.gyro,input.sample.accel); }
         }
-
-        match pad.read_input(20) {
-            Ok(Some(input)) => {
-                if !input.has_motion {
-                    continue;
-                }
-                seen = true;
-                last_report = Some(now);
-                hz_count += 1;
-                let dt = last_sample_at
-                    .map(|t| (now - t).as_secs_f32().clamp(0.0005, 0.05))
-                    .unwrap_or(0.002);
-                last_sample_at = Some(now);
-                let turbo = (input.extra2 & 0x02) != 0;
-                let (dx, dy, _toggled, on) = aim.step(&input.sample, turbo, dt, &cfg);
-                gyro_on = on;
-                if cfg.mouse && (dx != 0 || dy != 0) {
-                    if let Some(m) = mouse.as_mut() {
-                        m.move_by(dx, dy)?;
-                    }
-                }
-                if let Some(d) = dsu.as_mut() {
-                    let live = last_report.map(|t| t.elapsed() < std::time::Duration::from_millis(250)).unwrap_or(false);
-                    let _ = d.tick(live);
-                    d.publish(input.sample.gyro, input.sample.accel);
-                }
-            }
-            Ok(None) => {
-                if let Some(d) = dsu.as_mut() {
-                    let _ = d.tick(false);
-                }
-            }
-            Err(e) => return Err(e),
+        if now.duration_since(sent)>=Duration::from_millis(4) && motion!=[0,0] {
+            if let Some(m)=mouse.as_mut(){m.move_by(motion[0],motion[1])?}
+            sent=now; motion=[0,0];
         }
-
-        let timed_out = last_report.map(|t| t.elapsed() > std::time::Duration::from_millis(500)).unwrap_or_else(|| now.duration_since(last_keepalive) > std::time::Duration::from_millis(500));
-        if timed_out && now.duration_since(last_keepalive) >= std::time::Duration::from_millis(500) {
-            last_keepalive = now;
-            if seen {
-                let _ = pad.raw_stream_frame(true);
-            } else {
-                let _ = pad.set_raw_data(true);
+        if let Some(inp)=input {
+            if now.duration_since(ui_tick)>=Duration::from_millis(100) {
+                ui_tick=now;
+                let mut s=status.lock().unwrap_or_else(|e|e.into_inner());
+                s.gyro_dps=[
+                    inp.sample.gyro[0] as f32*GYRO_DPS_PER_UNIT,
+                    inp.sample.gyro[1] as f32*GYRO_DPS_PER_UNIT,
+                    inp.sample.gyro[2] as f32*GYRO_DPS_PER_UNIT,
+                ];
+                s.accel_g=[
+                    inp.sample.accel[0] as f32/ACCEL_UNIT_PER_G,
+                    inp.sample.accel[1] as f32/ACCEL_UNIT_PER_G,
+                    inp.sample.accel[2] as f32/ACCEL_UNIT_PER_G,
+                ];
             }
         }
-
-        if tick.elapsed() >= std::time::Duration::from_secs(1) {
-            let hz = hz_count as f32 / tick.elapsed().as_secs_f32();
-            hz_count = 0;
-            tick = Instant::now();
-            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-            st.running = true;
-            st.hz = hz;
-            st.gyro_on = gyro_on;
-            st.dsu_clients = dsu.as_ref().map(|d| d.clients()).unwrap_or(0);
-            st.error = dsu_error.clone();
-            st.text = if !seen {
-                "Нет потока EF: пад спит или не в XInput.".into()
-            } else {
-                let g = if !cfg.mouse { "мышь выкл".into() }
-                    else if gyro_on { format!("гироскоп вкл") }
-                    else { "гироскоп выкл (Turbo)".into() };
-                let d = if dsu.is_some() { format!("DSU: {} кл.", st.dsu_clients) }
-                    else if let Some(e) = &dsu_error { format!("DSU ошибка: {e}") }
-                    else { "DSU выкл".into() };
-                format!("EF {:.0} Гц · {} · {}", hz, g, d)
-            };
-        }
-        if last_sample_at.is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+        if tick.elapsed()>=Duration::from_secs(1) {
+            let hz=hz_count as f32/tick.elapsed().as_secs_f32();
+            hz_count=0; tick=Instant::now();
+            let clients=dsu.as_ref().map(|d|d.clients()).unwrap_or_default();
+            let g=if !cfg.mouse {"мышь выкл"} else if create_only {"без движения"} else if gyro_on {"мышь вкл"} else {"Turbo выкл"};
+            let d=if cfg.dsu {format!("DSU: {clients}")} else {"DSU выкл".into()};
+            let mut s=status.lock().unwrap_or_else(|e|e.into_inner());
+            s.pulse=s.pulse.wrapping_add(1);
+            s.running=true; s.hz=hz; s.gyro_on=gyro_on && cfg.mouse && !create_only;
+            s.dsu_clients=clients; s.text=format!("EF {hz:.0} Гц · {g} · {d}");
         }
     }
     Ok(())

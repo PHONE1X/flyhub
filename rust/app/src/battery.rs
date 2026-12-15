@@ -125,8 +125,12 @@ fn warn(kind: &str, title: &str, body: &str) {
 /// Run the watcher: poll the pad, record what it says, warn when asked.
 pub fn watch_loop() {
     loop {
-        if let Ok(pad) = flyhub_core::proto::pad::PadHandle::open() {
-            if let Ok(s) = pad.status() {
+        let read=||->Result<_,String>{
+            let _lock=flyhub_core::proto::pad::legacy_led::transaction_lock()?;
+            flyhub_core::proto::pad::PadHandle::open()?.status()
+        };
+        {
+            if let Ok(s) = read() {
                 let rec = Record {
                     level: s.battery.min(6),
                     percent: s.percent,

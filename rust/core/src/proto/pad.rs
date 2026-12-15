@@ -165,6 +165,22 @@ impl PadHandle {
         Ok(Self { dev: crate::hid::find_pad()? })
     }
 
+    /// Never pick another member of the product family for raw mode or recovery.
+    pub(crate) fn open_native() -> Result<Self, String> {
+        use crate::hid::{PAD_PID, VID, VENDOR_USAGE_PAGE};
+        let nodes = crate::hid::list_flydigi()?;
+        let mut candidates = nodes.iter().filter(|n|
+            n.vendor_id == VID && n.product_id == PAD_PID && n.usage_page == VENDOR_USAGE_PAGE);
+        let one = candidates.next().ok_or("no 37d7:2401 / usage 0xffa0")?;
+        if candidates.next().is_some() { return Err("ambiguous native gyro device".into()) }
+        let pad = Self::open()?;
+        let n = &pad.dev.info;
+        if n.vendor_id != VID || n.product_id != PAD_PID || n.usage_page != VENDOR_USAGE_PAGE || n.path != one.path {
+            return Err("changed or mismatched native HID collection".into());
+        }
+        Ok(pad)
+    }
+
     pub fn path(&self) -> String {
         self.dev.info.path.clone()
     }
@@ -206,7 +222,7 @@ impl PadHandle {
     pub fn set_raw_data(&self, on: bool) -> Result<(), String> {
         if on {
             for cmd in [0x01u8, 0xA1, 0x02, 0x04] {
-                let _ = self.write_frame(&frame(cmd, &[0x02]));
+                self.write_frame(&frame(cmd, &[0x02]))?;
                 std::thread::sleep(std::time::Duration::from_millis(55));
             }
         }

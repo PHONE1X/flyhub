@@ -134,13 +134,16 @@ pub fn controller(ui: &mut egui::Ui, app: &mut App) {
             ));
         }
         // Off by default: a notice about a blink the user can see anyway is noise.
-        let mut warn = crate::battery::warnings_enabled();
+        let mut warn=app.warnings_enabled;
         theme::row(ui, t("Предупреждать о низком заряде", "Warn on low charge"), Some(t(
             "Уведомление на 40% и на 20%, не чаще раза в 6 часов. По умолчанию выключено.",
             "A notice at 40% and 20%, at most once per 6 hours.",
         )), |ui| {
             if theme::toggle(ui, &mut warn) {
-                crate::battery::set_warnings(warn);
+                app.warnings_enabled=warn;
+                if !app.disk.put("battery-warn",Box::new(move||{crate::battery::set_warnings(warn);Ok(())})){
+                    app.notify("Settings writer stopped",true)
+                }
             }
         });
         let _ = charging;
@@ -225,6 +228,7 @@ fn ensure_profiles(app: &mut App) {
     // Never retry every frame: a failed read used to loop at 60 Hz and the
     // window froze for good.
     if !app.profiles_loaded
+        && !app.native_gyro_mgr.running()
         && app.pad_online
         && !app.is_busy("profiles")
         && !app.is_busy("write")
@@ -265,7 +269,7 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()/2).map(|i| u8::from_str_radix(&s[i*2..i*2+2],16).unwrap()).collect()
 }
 
-fn library_list() -> Vec<String> {
+pub fn library_list() -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(crate::library_dir())
         .map(|d| {
             d.flatten()
@@ -362,10 +366,14 @@ pub fn profiles(ui: &mut egui::Ui, app: &mut App) {
             }
         });
         ui.add_space(8.0);
-        for name in library_list() {
+        for name in app.profile_files.clone() {
             theme::row(ui, &name, None, |ui| {
                 if ui.button(t("Удалить", "Delete")).clicked() {
-                    let _ = std::fs::remove_file(crate::library_dir().join(format!("{name}.json")));
+                    let file=name.clone();
+                    app.bg("delete-profile", move|| {
+                        let r=std::fs::remove_file(crate::library_dir().join(format!("{file}.json")));
+                        Box::new(move|app| if let Err(e)=r{app.notify(e.to_string(),true)})
+                    });
                 }
                 for slot in (0..4u8).rev() {
                     if ui.button(format!("→ {}", slot + 1)).on_hover_text(t("Загрузить в этот слот пада", "Load into this pad slot")).clicked() {
@@ -483,13 +491,16 @@ pub fn start_remap_service(app: &mut App) {
     if let Some(s) = app.remap_service.take() {
         s.stop();
     }
-    match flyhub_core::output::Output::open() {
-        Ok(out) => {
-            let sink: Box<dyn flyhub_core::output::Sink + Send> = Box::new(out);
-            app.remap_service = Some(flyhub_core::service::PadService::start(app.remap.clone(), sink));
-        }
-        Err(e) => app.notify(e, true),
-    }
+    app.bg("remap-init",||{
+        let result=flyhub_core::output::Output::open();
+        Box::new(move|app|{
+            if !app.remap.enabled {return}
+            match result {
+                Ok(out)=>app.remap_service=Some(flyhub_core::service::PadService::start(app.remap.clone(), Box::new(out))),
+                Err(e)=>app.notify(e,true),
+            }
+        })
+    });
 }
 
 pub fn buttons(ui: &mut egui::Ui, app: &mut App) {
@@ -586,7 +597,7 @@ pub fn buttons(ui: &mut egui::Ui, app: &mut App) {
         theme::row(ui, t("Включено", "Enabled"), Some(if running { t("служба работает", "service running") } else { t("служба остановлена", "service stopped") }), |ui| {
             if theme::toggle(ui, &mut on) {
                 app.remap.enabled = on;
-                let _ = crate::save_json("remap.json", &app.remap);
+                app.persist("remap.json", app.remap.clone());
                 if on { start_remap_service(app); } else if let Some(s) = app.remap_service.take() { s.stop(); }
             }
         });
@@ -645,8 +656,8 @@ pub fn buttons(ui: &mut egui::Ui, app: &mut App) {
             } else {
                 app.remap.binds.retain(|b| !(b.button == nb.button && b.when_held == nb.layer));
                 app.remap.binds.push(Bind { button: nb.button, action, when_held: nb.layer, tap_ms: 0 });
-                let _ = crate::save_json("remap.json", &app.remap);
-                if let Some(s) = &app.remap_service { s.set_remap(app.remap.clone()); }
+                app.persist("remap.json", app.remap.clone());
+                app.remap_dirty=true;
                 app.notify(t("Привязка добавлена", "Binding added"), false);
             }
         }
@@ -663,11 +674,11 @@ pub fn buttons(ui: &mut egui::Ui, app: &mut App) {
         }
         if let Some(i) = remove {
             app.remap.binds.remove(i);
-            let _ = crate::save_json("remap.json", &app.remap);
-            if let Some(s) = &app.remap_service { s.set_remap(app.remap.clone()); }
+            app.persist("remap.json", app.remap.clone());
+            app.remap_dirty=true;
         }
         if let Some(s) = &app.remap_service {
-            let st = s.status();
+            let Some(st)=s.try_status() else{return};
             if let Some(e) = st.last_error {
                 ui.label(egui::RichText::new(e).size(12.0).color(theme::CLAY));
             } else if let Some(a) = st.last_action {
@@ -690,7 +701,7 @@ pub fn buttons(ui: &mut egui::Ui, app: &mut App) {
 
 pub fn push_trigger_settings(app: &mut App) {
     app.trig_dirty_at = None;
-    if !app.trig_tx.as_ref().is_some_and(|tx| tx.send(app.trig.clone()).is_ok()) {
+    if !app.trig_tx.put("triggers",app.trig.clone()) {
         app.notify("Trigger writer stopped", true);
     }
 }
@@ -704,8 +715,8 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
     ));
 
     // Never ask the engine from here: the background poller already has it.
-    app.trig_stats = app.trig_live.lock().unwrap().clone();
-    let err = app.trig_err.lock().unwrap().clone();
+    if let Ok(st)=app.trig_live.try_lock(){app.trig_stats=st.clone()}
+    let err=app.trig_err.try_lock().ok().and_then(|e|e.clone());
     let mismatch = app.trig_stats.as_ref().is_some_and(|s| s.running && (
         s.enabled != app.trig.enabled || s.settings.only_pressed != app.trig.only_pressed
         || s.settings.auto != app.trig.auto));
@@ -723,8 +734,10 @@ pub fn triggers(ui: &mut egui::Ui, app: &mut App) {
             "The trigger engine is not running; nothing here will act. On Linux it is the flyhub-engine service.",
         ));
         if cfg!(target_os = "linux") && theme::primary(ui, true, t("Запустить движок (спросит пароль)", "Start engine (asks for password)")) {
+            app.bg("start-engine",move||{
             let ok = std::process::Command::new("pkexec").args(["systemctl", "enable", "--now", "flyhub-engine"]).status().map(|s| s.success()).unwrap_or(false);
-            if ok { app.notify(t("Движок запущен", "Engine started"), false); } else { app.notify(t("Не удалось запустить движок", "Could not start the engine"), true); }
+            Box::new(move|app|if ok {app.notify(t("Движок запущен","Engine started"),false)}else{app.notify(t("Не удалось запустить движок","Could not start the engine"),true)})
+            });
         }
     }
 
@@ -922,7 +935,7 @@ pub fn gyro(ui: &mut egui::Ui, app: &mut App) {
         let base = profile::OFF_MOTION;
         let mut m = app.motion_edit.unwrap_or_else(|| {
             let mut a = [0u8; 8];
-            a.copy_from_slice(&prof.blob[base..base + 8]);
+            if let Some(bytes)=prof.blob.get(base..base+8){a.copy_from_slice(bytes)}
             a
         });
         let before = m;
@@ -951,7 +964,7 @@ pub fn gyro(ui: &mut egui::Ui, app: &mut App) {
         if m != before { app.motion_edit = Some(m); }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if theme::primary(ui, app.motion_edit.is_some(), t("Записать в пад", "Write to the pad")) {
+            if theme::primary(ui, !app.native_gyro_mgr.running() && prof.blob.len()>=base+8 && app.motion_edit.is_some(), t("Записать в пад", "Write to the pad")) {
                 let mut blob = prof.blob.clone();
                 blob[base..base + 8].copy_from_slice(&m);
                 app.bg_write(t("Гироскоп записан в пад", "Gyro written"), move || pad().and_then(|p| {
@@ -977,25 +990,21 @@ pub fn native_gyro_card(ui: &mut egui::Ui, app: &mut App) {
     let t = move |a: &'static str, b: &'static str| if ru { a } else { b };
     theme::card(ui, t("Нативный гироскоп (реально в пространстве)", "Native gyro (real space)"), |ui| {
         theme::hint(ui, t(
-            "Отдельный режим от «гироскоп в паде → стик»: FlyHub читает настоящие датчики пада и превращает поворот в движение мыши и/или отдаёт DSU (127.0.0.1:26760) для эмуляторов. Стики, кнопки и курки остаются обычным XInput-падом.",
-            "Separate from the on-pad gyro→stick mode: FlyHub reads the real IMU and drives the mouse and/or a CemuHook DSU server (127.0.0.1:26760). Sticks, buttons and triggers stay normal XInput.",
+            "Отдельный режим от «гироскоп в паде → стик»: FlyHub читает настоящие датчики пада и превращает поворот в движение мыши и/или отдаёт DSU (127.0.0.1:26760) для эмуляторов. Эксперимент: совместимость с XInput зависит от прошивки.",
+            "Separate from the on-pad gyro→stick mode: FlyHub reads the real IMU and drives the mouse and/or a CemuHook DSU server (127.0.0.1:26760). Experimental: check XInput on your firmware.",
         ));
         ui.add_space(6.0);
-        if !app.pad_online {
-            theme::gate(ui, t("Пад не подключён.", "Pad not connected."));
-            return;
-        }
         let mgr = app.native_gyro_mgr.clone();
         let st = mgr.status();
         let mut cfg = app.native_gyro.clone();
         let before = format!("{:?}", (cfg.mouse, cfg.dsu, cfg.sensitivity, cfg.use_toggle, cfg.player_space, cfg.invert_x, cfg.invert_y));
         ui.horizontal(|ui| {
             if st.running {
-                if theme::button(ui, true, t("Остановить нативный гироскоп", "Stop native gyro")) {
+                if theme::button(ui, !mgr.stopping(), t("Остановить нативный гироскоп", "Stop native gyro")) {
                     mgr.stop();
                 }
-            } else if theme::primary(ui, true, t("Включить нативный гироскоп", "Start native gyro")) {
-                mgr.start_with(cfg.clone());
+            } else if theme::primary(ui, app.pad_online && !app.is_busy("write") && !app.is_busy("profiles") && (cfg.mouse || cfg.dsu), t("Включить нативный гироскоп", "Start native gyro")) {
+                if let Err(e)=mgr.start_with(cfg.clone()){app.notify(e,true)}
             }
             if st.running {
                 theme::stat(ui, t("Статус", "Status"), &st.text, if st.error.is_some() { theme::CLAY } else { theme::LIME });
@@ -1032,12 +1041,37 @@ pub fn native_gyro_card(ui: &mut egui::Ui, app: &mut App) {
         let now = format!("{:?}", (cfg.mouse, cfg.dsu, cfg.sensitivity, cfg.use_toggle, cfg.player_space, cfg.invert_x, cfg.invert_y));
         if now != before {
             app.native_gyro = cfg.clone();
-            let _ = crate::save_json("native-gyro.json", &cfg);
-            mgr.update_config(cfg);
+            app.persist("native-gyro.json",cfg.clone());
+            app.native_dirty=!mgr.update_config(cfg);
         }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(egui::RichText::new(t("Живые данные IMU (то, что реально читает FlyHub)", "Live IMU data (what FlyHub actually reads)")).size(12.5).color(theme::TXT3));
+        ui.add_space(4.0);
+        if st.running && !mgr.stopping() && (st.gyro_dps.iter().any(|v| v.abs() > 0.0001) || st.accel_g.iter().any(|v| v.abs() > 0.0001)) {
+            egui::Grid::new("imu_live").num_columns(4).spacing([18.0, 4.0]).show(ui, |ui| {
+                ui.label(egui::RichText::new("").size(12.0));
+                ui.label(egui::RichText::new("X").monospace().size(12.0).color(theme::TXT3));
+                ui.label(egui::RichText::new("Y").monospace().size(12.0).color(theme::TXT3));
+                ui.label(egui::RichText::new("Z").monospace().size(12.0).color(theme::TXT3));
+                ui.end_row();
+                ui.label(egui::RichText::new(t("Гироскоп, °/с", "Gyro, °/s")).size(12.0).color(theme::TXT2));
+                for v in st.gyro_dps { ui.label(egui::RichText::new(format!("{v:>7.2}")).monospace().size(12.5).color(theme::LIME)); }
+                ui.end_row();
+                ui.label(egui::RichText::new(t("Акселерометр, g", "Accel, g")).size(12.0).color(theme::TXT2));
+                for v in st.accel_g { ui.label(egui::RichText::new(format!("{v:>7.3}")).monospace().size(12.5).color(theme::TXT1)); }
+                ui.end_row();
+            });
+        } else {
+            theme::hint(ui, t(
+                "Пока нет данных: включи нативный режим и подвинь/поверни пад — здесь побегут °/с и g (это не мышь и не DSU, а сам датчик).",
+                "No data yet: start native mode and move/tilt the pad — °/s and g will move here (the sensor itself, not mouse/DSU).",
+            ));
+        }
+        ui.add_space(4.0);
         theme::hint(ui, t(
-            "Пока нативный режим активен, служба vader5-mode на паузе (она сбрасывает сырой поток раз в минуту). Останови режим перед выключением FlyHub — или просто закрой окно, FlyHub сам вернёт XInput.",
-            "While native mode is active the old vader5-mode unit is paused. Stopping the mode or closing FlyHub returns XInput.",
+            "Сначала проверь только DSU. Во время записи EF смена профилей и опрос батареи приостановлены. Перед выходом нажми Стоп. В Windows крестик сворачивает окно. Сайт Gamepad Tester читает гироскоп только у DualSense/Switch в Web Gamepad API; обычный Xbox-пад (XInput) доп. осей не отдаёт — для сайта это ожидаемо, смотри данные выше или DSU-клиент.",
+            "Test DSU first. Profile writes and battery polling pause. Stop before quitting; Windows close only minimizes. Gamepad Tester reads gyro only from DualSense/Switch extended Gamepad API axes; a plain Xbox/XInput pad exposes none — expected for that site; watch the live IMU above or use a DSU client.",
         ));
     });
 }
@@ -1185,7 +1219,7 @@ fn hotkeys_card(ui: &mut egui::Ui, app: &mut App) {
             });
         });
         ui.add_space(6.0);
-        let library = library_list();
+        let library = app.profile_files.clone();
         let mut remove = None;
         for (i, bind) in app.hotkeys.binds.iter_mut().enumerate() {
             ui.horizontal(|ui| {
@@ -1235,10 +1269,7 @@ fn hotkeys_card(ui: &mut egui::Ui, app: &mut App) {
         }
     });
     if app.hotkeys != before {
-        let r = crate::save_json(hotkeys::FILE, &app.hotkeys);
-        if let Err(e) = r {
-            app.notify(e, true);
-        }
+        app.persist(hotkeys::FILE,app.hotkeys.clone());
     }
 }
 

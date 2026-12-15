@@ -94,6 +94,7 @@ fn act(target: &Target) -> Result<u8, String> {
 
 /// Buzz the grips `n` times: the confirmation you can feel mid-game.
 fn buzz(n: u8) {
+    let Ok(_lock)=flyhub_core::proto::pad::legacy_led::transaction_lock() else{return};
     if let Ok(pad) = PadHandle::open() {
         for _ in 0..n.max(1) {
             let _ = pad.rumble(140, 140, 0, 0);

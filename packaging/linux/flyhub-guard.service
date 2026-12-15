@@ -1,0 +1,17 @@
+[Unit]
+Description=FlyHub GUI with native gyro recovery
+After=graphical-session.target
+
+[Service]
+Type=exec
+# Do not install as a system service. Launch this GUI only on demand.
+# Set FLYHUB_NATIVE=1 in a user drop-in only after baseline testing.
+Environment=FLYHUB_NATIVE=0
+ExecStartPre=-%h/.local/libexec/flyhub-guard --gyro-recover
+ExecStart=%h/.local/libexec/flyhub-guard
+ExecStopPost=%h/.local/libexec/flyhub-guard --gyro-recover
+KillMode=control-group
+Restart=no
+TimeoutStartSec=20s
+TimeoutStopSec=20s
+StandardError=journal

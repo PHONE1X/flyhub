@@ -11,6 +11,11 @@
 #[cfg(target_os = "linux")]
 mod audio;
 mod battery;
+mod frame_guard;
+#[cfg(test)]
+mod gyro_smoke;
+mod latest;
+type DiskWrite = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 mod dockview;
 mod dockmusic;
 mod hotkeys;
@@ -87,10 +92,17 @@ pub struct App {
     /// took milliseconds per frame.
     pub device_list: Vec<flyhub_core::hid::HidNode>,
     /// Newest trigger settings waiting to be sent; the worker coalesces them.
-    pub trig_tx: Option<std::sync::mpsc::Sender<TriggerSettings>>,
-    trig_join: Option<std::thread::JoinHandle<()>>,
+    trig_tx: latest::Latest<TriggerSettings>,
+    disk: latest::Latest<DiskWrite>,
+    watch: frame_guard::Watch,
+    native_dirty: bool,
+    warnings_enabled: bool,
+    profile_files: Vec<String>,
+    last_files: Instant,
+    music: dockmusic::MusicCfg,
+    live: Option<dockmusic::Live>,
+    live_at: Instant,
     trig_err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    heartbeat: Instant,
 
     pub remap: RemapSettings,
     pub remap_service: Option<std::sync::Arc<flyhub_core::service::PadService>>,
@@ -107,14 +119,14 @@ pub struct App {
     pub bg_tx: std::sync::mpsc::Sender<Apply>,
     pub bg_rx: std::sync::mpsc::Receiver<Apply>,
     pub busy: std::collections::HashSet<&'static str>,
-    pub ctx: Option<egui::Context>,
+    remap_dirty: bool,
     pub profiles_retry: Instant,
     pub light_retry: Instant,
     pub dock_retry: Instant,
     pub hotkeys: hotkeys::Hotkeys,
     /// Cached dock picture: the file is large and the page redraws constantly.
     dock_keep: Option<dockview::DockKeep>,
-    dock_keep_mtime: Option<std::time::SystemTime>,
+
     /// Windows: the close button minimises (the background work lives in
     /// this process); only "Quit" really exits.
     pub quitting: bool,
@@ -151,7 +163,8 @@ pub fn save_json<T: serde::Serialize>(name: &str, value: &T) -> Result<(), Strin
     // Write beside the target and rename: a crash or a kill in the middle of a
     // write used to leave a truncated file, and the next start read it as
     // "no settings" and fell back to defaults. That is why settings "reset".
-    let tmp = dir.join(format!(".{name}.tmp"));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(".{name}.{}.{}.tmp",std::process::id(),SEQ.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join(name)).map_err(|e| e.to_string())
 }
@@ -175,33 +188,37 @@ impl Default for Prefs {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(done: std::sync::mpsc::Sender<()>) -> Self {
         let prefs: Prefs = load_json("prefs.json");
         let remap: RemapSettings = load_json("remap.json");
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
         let trig_live: std::sync::Arc<std::sync::Mutex<Option<flyhub_core::engine::daemon::TriggerStats>>> =
             Default::default();
-        let (trig_tx, trig_rx) = std::sync::mpsc::channel::<TriggerSettings>();
+
         let (trig, initial_error) = match flyhub_core::engine::daemon::try_load_user() {
             Ok(s) => (s, None),
             Err(e) => (TriggerSettings::default(), Some(e)),
         };
         let trig_err = std::sync::Arc::new(std::sync::Mutex::new(initial_error));
         let errors = trig_err.clone();
-        let trig_join = std::thread::spawn(move || {
-            while let Ok(mut next) = trig_rx.recv() {
-                while let Ok(newest) = trig_rx.try_recv() { next = newest; }
-                let enabled = next.enabled;
-                let result = flyhub_core::engine::daemon::apply_settings(next, enabled);
-                if let Err(e) = &result { life(&format!("triggers: {e}")); }
-                *errors.lock().unwrap() = result.err();
+        let trig_tx = latest::Latest::spawn("trigger-writer",done.clone(),move|_,next:&TriggerSettings|{
+            let result=flyhub_core::engine::daemon::apply_settings(next.clone(),next.enabled);
+            if let Err(e)=&result { life(&format!("triggers: {e}")); }
+            *errors.lock().unwrap_or_else(|e|e.into_inner())=result.err();
+        });
+        let error_tx=bg_tx.clone();
+        let disk=latest::Latest::spawn("settings-writer",done,move|key,job:&DiskWrite|{
+            if let Err(e)=job(){
+                let _=error_tx.send(Box::new(move|app:&mut App|app.notify(format!("{key}: {e}"),true)) as Apply);
             }
         });
-        {
+        let native_gyro_mgr=flyhub_core::native::NativeGyroManager::default();
+        let watch=frame_guard::Watch::new(native_gyro_mgr.clone());
+        if !cfg!(test) {
             let slot = trig_live.clone();
             std::thread::spawn(move || loop {
                 let st = flyhub_core::engine::daemon::stats().ok();
-                *slot.lock().unwrap() = st;
+                *slot.lock().unwrap_or_else(|e|e.into_inner()) = st;
                 std::thread::sleep(Duration::from_millis(250));
             });
         }
@@ -234,10 +251,12 @@ impl App {
             trig_stats: None,
             trig_live,
             device_list: Vec::new(),
-            trig_tx: Some(trig_tx),
-            trig_join: Some(trig_join),
+            trig_tx, disk, watch,
+            native_dirty:false,
+            warnings_enabled:battery::warnings_enabled(),
+            profile_files:vec![], last_files:Instant::now()-Duration::from_secs(3),
+            music:dockmusic::load(), live:None, live_at:Instant::now(),
             trig_err,
-            heartbeat: Instant::now(),
             trig_dirty_at: None,
             trig_poll: Instant::now() - Duration::from_secs(10),
             remap,
@@ -246,21 +265,34 @@ impl App {
             motors: [180, 180, 200, 200],
             gyro_sample: None,
             native_gyro: load_json("native-gyro.json"),
-            native_gyro_mgr: Default::default(),
+            native_gyro_mgr,
             battery: battery::load(),
             bg_tx,
             bg_rx,
             busy: Default::default(),
-            ctx: None,
+            remap_dirty:false,
             profiles_retry: Instant::now() - Duration::from_secs(60),
             light_retry: Instant::now() - Duration::from_secs(60),
             dock_retry: Instant::now() - Duration::from_secs(60),
             hotkeys: load_json(hotkeys::FILE),
-            dock_keep: None,
-            dock_keep_mtime: None,
+            dock_keep: Some(load_json("dock-keep.json")),
             quitting: false,
         };
-        if app.remap.enabled {
+        match flyhub_core::native::recovery_pending() {
+            Ok(true) => {
+                let tx = app.bg_tx.clone();
+                std::thread::spawn(move || {
+                    let r = flyhub_core::native::recover(false);
+                    let _ = tx.send(Box::new(move |app: &mut App| match r {
+                        Ok(()) => app.notify("Гироскоп восстановлен после прошлого сбоя", false),
+                        Err(e) => app.notify(format!("Восстановление гироскопа: {e} (flyhub --gyro-recover)"), true),
+                    }));
+                });
+            }
+            Ok(false) => {}
+            Err(e) => app.notify(format!("Журнал гироскопа: {e}"), true),
+        }
+        if !cfg!(test) && app.remap.enabled {
             views::start_remap_service(&mut app);
         }
         app
@@ -285,58 +317,42 @@ impl App {
         if !self.busy.insert(key) {
             return;
         }
-        let tx = self.bg_tx.clone();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            // Never wait on the hardware lock forever: one stuck pad operation
-            // used to freeze every later job, so settings silently stopped
-            // applying. Jobs give up after a few seconds and say so.
-            let _profile_lock = if matches!(key, "profiles" | "light" | "write") {
-                match flyhub_core::proto::pad::legacy_led::transaction_lock() {
-                    Ok(lock) => Some(lock),
-                    Err(e) => {
-                        let _ = tx.send(Box::new(move |app: &mut App| {
-                            app.busy.remove(key); app.notify(e,true);
-                        }));
-                        return;
-                    }
+        let tx=self.bg_tx.clone();
+        let launch=std::thread::Builder::new().name(format!("job-{key}")).spawn(move || {
+            let job=||->Result<Apply,String>{
+                if matches!(key,"pick-image"|"start-engine"|"library"|"delete-profile"|"music-live"|"remap-init"){
+                    return Ok(work());
                 }
-            } else { None };
-            let mut guard = None;
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while Instant::now() < deadline {
-                match HW.try_lock() {
-                    Ok(g) => {
-                        guard = Some(g);
-                        break;
+                // Owner order: same-user profile.lock -> process HW -> HID.
+                // Neither a callback nor request_repaint may run holding these.
+                let _profile_lock=if matches!(key,"profiles"|"light"|"write"){
+                    Some(flyhub_core::proto::pad::legacy_led::transaction_lock()?)
+                }else{None};
+                let start=Instant::now();
+                let _hw=loop {
+                    match HW.try_lock(){
+                        Ok(g)=>break g,
+                        Err(std::sync::TryLockError::Poisoned(e))=>break e.into_inner(),
+                        Err(_) if start.elapsed()<Duration::from_secs(4)=>std::thread::sleep(Duration::from_millis(50)),
+                        _=>return Err("Пад занят".into())
                     }
-                    Err(std::sync::TryLockError::Poisoned(e)) => {
-                        guard = Some(e.into_inner());
-                        break;
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
-                }
-            }
-            let Some(_g) = guard else {
-                let _ = tx.send(Box::new(|app: &mut App| {
-                    app.busy.remove(key);
-                    app.notify(if app.ru { "Пад занят — повтори" } else { "Pad busy, try again" }, true);
-                }));
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-                return;
+                };
+                Ok(work())
             };
-            let apply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                .unwrap_or_else(|_| Box::new(|app: &mut App| app.notify("internal error", true)));
-            let _ = tx.send(Box::new(move |app: &mut App| {
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                .unwrap_or_else(|_|Err(format!("job {key} panicked")));
+            let _=tx.send(Box::new(move|app:&mut App|{
                 app.busy.remove(key);
-                apply(app);
+                match result{
+                    Ok(apply)=>apply(app),
+                    Err(_) if key=="poll"=>(),
+                    Err(e)=>app.notify(e,true),
+                }
             }));
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
         });
+        if let Err(e)=launch{
+            self.busy.remove(key); self.notify(format!("{key}: {e}"),true); return;
+        }
         if key == "write" || key == "gyro" {
             self.notify(if self.ru { "Работаю…" } else { "Working…" }, false);
         }
@@ -424,25 +440,11 @@ impl App {
         });
     }
 
-    /// The dock picture, parsed once and kept until the file changes.
-    pub fn dock_keep_cache(&mut self) -> dockview::DockKeep {
-        let path = config_dir().join("dock-keep.json");
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if mtime != self.dock_keep_mtime || self.dock_keep.is_none() {
-            self.dock_keep = Some(load_json("dock-keep.json"));
-            self.dock_keep_mtime = mtime;
-        }
-        self.dock_keep.clone().unwrap_or_default()
+    pub fn persist<T:serde::Serialize+Send+Sync+'static>(&mut self,key:&'static str,t:T){
+        if !self.disk.put(key,Box::new(move||save_json(key,&t))){self.notify("Settings writer stopped",true)}
     }
-
-    /// Drop the cache after we write the file ourselves.
-    pub fn forget_dock_keep(&mut self) {
-        self.dock_keep = None;
-        self.dock_keep_mtime = None;
-    }
-
-    pub fn save_prefs(&self) {
-        let _ = save_json("prefs.json", &Prefs {
+    pub fn save_prefs(&mut self) {
+        self.persist("prefs.json", Prefs {
             lang_en: !self.ru,
             light_colour: self.light_colour,
             light_brightness: self.light_brightness,
@@ -472,26 +474,21 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.watch.stop();
         self.native_gyro_mgr.stop();
         if self.trig_dirty_at.is_some() { views::push_trigger_settings(self); }
-        drop(self.trig_tx.take());
-        if let Some(worker) = self.trig_join.take() {
-            if worker.join().is_err() { life("trigger writer panicked"); }
-        }
-        life("on_exit");
+        self.trig_tx.close();
+        self.disk.close();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.ctx.is_none() {
-            self.ctx = Some(ctx.clone());
+        self.watch.stage(1);
+        self.watch.focus(ctx.input(|i|i.focused && i.viewport().minimized!=Some(true)));
+        if !self.trig_tx.flush() || !self.disk.flush() {self.notify("Writer stopped",true)}
+        if self.remap_dirty {
+            self.remap_dirty=self.remap_service.as_ref().is_some_and(|s|!s.try_remap(self.remap.clone()));
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
-            life("close requested by the window manager");
-        }
-        if self.heartbeat.elapsed() >= Duration::from_secs(60) {
-            self.heartbeat = Instant::now();
-            life("GUI tick");
-        }
+        if self.native_dirty { self.native_dirty=!self.native_gyro_mgr.update_config(self.native_gyro.clone()); }
         if self.trig_dirty_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(250)) {
             views::push_trigger_settings(self);
         }
@@ -501,13 +498,31 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             self.notify(self.tr("FlyHub свёрнут и работает дальше. Выйти — кнопка «Выход» сверху.", "FlyHub keeps running minimised. Use Quit to exit."), false);
         }
-        while let Ok(apply) = self.bg_rx.try_recv() {
+        self.watch.stage(2);
+        for _ in 0..16 {
+            let Ok(apply)=self.bg_rx.try_recv() else{break};
             apply(self);
         }
-        if self.last_poll.elapsed() > Duration::from_secs(3) {
+        if self.page==Page::Profiles && self.last_files.elapsed()>Duration::from_secs(1) {
+            self.last_files=Instant::now();
+            self.bg("library",||{
+                let files=views::library_list();
+                Box::new(move|app|app.profile_files=files)
+            });
+        }
+        if self.page==Page::Dock && self.music.enabled && self.live_at.elapsed()>Duration::from_millis(100){
+            self.live_at=Instant::now();
+            self.bg("music-live",||{
+                let value=dockmusic::live();
+                Box::new(move|app|app.live=value)
+            });
+        }
+        if self.native_gyro_mgr.running() { self.last_poll=Instant::now()-Duration::from_secs(5); }
+        if !self.native_gyro_mgr.running() && self.last_poll.elapsed() > Duration::from_secs(3) {
             self.poll_devices();
         }
 
+        self.watch.stage(3);
         egui::SidePanel::left("nav")
             .exact_width(210.0)
             .resizable(false)
@@ -561,6 +576,10 @@ impl eframe::App for App {
                                 .color(if on { theme::LIME } else { theme::CLAY }),
                         );
                     };
+                    if self.native_gyro_mgr.running() {
+                        if ui.small_button(self.tr("Стоп EF","Stop EF")).clicked() {self.native_gyro_mgr.stop()}
+                        ui.label(self.tr("Кэш","Cached"));
+                    }
                     dot(ui, self.pad_online, self.tr("Пад", "Pad"));
                     if let Some(s) = self.pad_status.clone() {
                         ui.add_space(4.0);
@@ -622,6 +641,7 @@ impl eframe::App for App {
             }
         }
 
+        self.watch.stage(if self.page==Page::Gyro {4} else {5});
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::INK1).inner_margin(egui::Margin::symmetric(26, 18)))
             .show(ctx, |ui| {
@@ -642,12 +662,33 @@ impl eframe::App for App {
                 });
             });
 
-        ctx.request_repaint_after(Duration::from_millis(if self.page == Page::Triggers { 100 } else { 500 }));
+        ctx.request_repaint_after(Duration::from_millis(if self.page == Page::Triggers || !self.busy.is_empty() || self.native_dirty {100} else {500}));
+        self.watch.stage(0);
     }
 }
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect();
+    if args.len()!=1 && args.iter().any(|a|a.starts_with("--gyro-")){
+        eprintln!("gyro subcommands are exclusive");
+        std::process::exit(2)
+    }
+    if let Some(flag)=args.first().map(String::as_str) {
+        if flag.starts_with("--gyro-") {
+
+            use flyhub_core::native;
+            let r=match flag {
+                "--gyro-worker"=>native::worker_cli(),
+                "--gyro-recover"=>native::recover(false),
+                "--gyro-recover-current"=>native::recover(true),
+                "--gyro-reset-current"=>native::reset_current(),
+                "--gyro-probe"=>native::probe_current().map(|n|println!("full EF reports in 2s: {n}")),
+                _=>Err("unknown gyro subcommand".into())
+            };
+            if let Err(e)=r{eprintln!("{e}"); std::process::exit(1)}
+            return Ok(())
+        }
+    }
     // A crash leaves a note instead of a window that silently vanished.
     std::panic::set_hook(Box::new(|info| {
         let dir = config_dir();
@@ -710,15 +751,11 @@ fn main() -> eframe::Result<()> {
     }
 
     life("start");
-    #[cfg(unix)]
-    install_fatal_signal_log();
-    // If a previous run died while native gyro was active, clear the raw bit
-    // so the pad is back to ordinary XInput before anything else touches it.
-    if flyhub_core::proto::pad::pad_present() {
-        if let Ok(p) = flyhub_core::proto::pad::PadHandle::open() {
-            let _ = p.set_raw_data(false);
-        }
-    }
+    // No implicit HID write here: a different instance could own the pad.
+    // The supervised launcher uses --gyro-recover before/after this process.
+    let (writer_done,drained)=std::sync::mpsc::channel();
+    // Load local settings before creating the Wayland surface, not in frame 1.
+    let app=App::new(writer_done);
     #[cfg(windows)]
     {
         // No services on Windows: the trigger engine, profile hotkeys, the
@@ -743,12 +780,20 @@ fn main() -> eframe::Result<()> {
     let r = eframe::run_native(
         "FlyHub",
         options,
-        Box::new(|cc| {
+        Box::new(move|cc| {
             theme::install_fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(app))
         }),
     );
+    // Window has gone. Give both writers a single shared bounded grace
+    // period. No join or I/O on the UI event loop, even on Exit.
+    let until=Instant::now()+Duration::from_millis(1500);
+    for _ in 0..2 {
+        if drained.recv_timeout(until.saturating_duration_since(Instant::now())).is_err() {
+            life("writer grace expired or worker unavailable; verify last edit"); break;
+        }
+    }
     if let Err(e) = &r {
         // Not a panic, but the window is gone all the same: leave a note.
         let _ = std::fs::create_dir_all(config_dir());
@@ -759,34 +804,6 @@ fn main() -> eframe::Result<()> {
     }
     life(&format!("exit: {r:?}").chars().take(300).collect::<String>());
     r
-}
-
-#[cfg(unix)]
-fn install_fatal_signal_log() {
-    use std::sync::atomic::{AtomicI32, Ordering};
-    static FD: AtomicI32 = AtomicI32::new(-1);
-    extern "C" fn on_fatal(sig: i32) {
-        let fd = FD.load(Ordering::Relaxed);
-        if fd >= 0 {
-            let msg = b"fatal signal received\n";
-            let _ = unsafe { libc::write(fd, msg.as_ptr() as *const libc::c_void, msg.len()) };
-        }
-        unsafe {
-            libc::signal(sig, libc::SIG_DFL);
-            libc::raise(sig);
-        }
-    }
-    let dir = config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(cpath) = std::ffi::CString::new(dir.join("crash.log").to_string_lossy().as_bytes()) {
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT, 0o644) };
-        if fd >= 0 {
-            FD.store(fd, Ordering::Relaxed);
-            for sig in [libc::SIGSEGV, libc::SIGABRT, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGHUP, libc::SIGTERM] {
-                unsafe { libc::signal(sig, on_fatal as *const () as libc::sighandler_t); }
-            }
-        }
-    }
 }
 
 fn life(line: &str) {

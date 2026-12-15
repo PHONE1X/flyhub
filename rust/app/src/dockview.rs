@@ -32,23 +32,16 @@ pub fn send(k: &DockKeep) -> Result<(), String> {
     d.write_led_config(k.mode, k.brightness, k.period, k.direction, &k.colours, &k.frames, k.encode).map(|_| ())
 }
 
-fn remember(k: &DockKeep) {
-    let mut stored: DockKeep = crate::load_json("dock-keep.json");
-    let enabled = stored.enabled;
-    stored = k.clone();
-    stored.enabled = enabled;
-    let _ = crate::save_json("dock-keep.json", &stored);
-}
-
 fn upload(app: &mut App, k: DockKeep, ok: &'static str) {
     // Up to 1 900 packets: never on the UI thread.
-    app.bg_write(ok, move || {
-        let r = send(&k);
-        if r.is_ok() {
-            remember(&k);
-        }
-        r
-    }, reread_dock);
+    let cached=k.clone();
+    app.bg_write(ok, move || send(&k),move|app|{
+        let mut cached=cached;
+        cached.enabled=app.dock_keep.as_ref().is_some_and(|old|old.enabled);
+        app.dock_keep=Some(cached.clone());
+        app.persist("dock-keep.json",cached);
+        reread_dock(app);
+    });
 }
 
 fn reread_dock(app: &mut App) {
@@ -167,7 +160,7 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
 
     // `dock()` runs every frame; parsing a 50-frame picture 60 times a second is
     // what froze the window. Cached, and re-read when the file changes.
-    let mut keep: DockKeep = app.dock_keep_cache();
+    let mut keep: DockKeep = app.dock_keep.clone().unwrap_or_default();
     if keep.background == 0 && keep.frames.is_empty() {
         keep.background = 10;
     }
@@ -188,9 +181,8 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
             "The firmware darkens the dock as the pad sleeps; FlyHub puts your last picture back.",
         )), |ui| {
             if theme::toggle(ui, &mut keep.enabled) {
-                let _ = crate::save_json("dock-keep.json", &keep);
-            app.forget_dock_keep();
-                app.forget_dock_keep();
+                app.persist("dock-keep.json",keep.clone());
+                app.dock_keep=Some(keep.clone());
             }
         });
         let mut show = info.show_animation_when_charging;
@@ -224,13 +216,13 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
         ui.add_space(4.0);
         theme::row(ui, t("Фикс включён", "Fix on"), None, |ui| { theme::toggle(ui, &mut app.dock_spark_fix); });
         if theme::slider_row(ui, t("Яркость фона анимаций", "Animation background"), Some(t("0 — чёрный (могут быть искры), 8–14 — почти не заметно.", "0 = black.")), &mut keep.background, 0..=30) {
-            let _ = crate::save_json("dock-keep.json", &keep);
-            app.forget_dock_keep();
+            app.persist("dock-keep.json",keep.clone());
+            app.dock_keep=Some(keep.clone());
         }
     });
 
     // Music mode: flashes over the picture, in time with what is playing.
-    let before = crate::dockmusic::load();
+    let before=app.music.clone();
     let mut music = before.clone();
     let mut probe: Option<[u8; 3]> = None;
     let mut restore = false;
@@ -264,7 +256,7 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
         ui.add_space(4.0);
         // Live: the service publishes its level, so this is what the dock is
         // showing right now, not a mock-up.
-        let live = if music.enabled { crate::dockmusic::live() } else { None };
+        let live = if music.enabled { app.live } else { None };
         let preview_level = live.map(|l| l.level).unwrap_or(0.45);
         let frame = crate::dockmusic::preview_frame(&music.style, preview_level, music.colour);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 150.0), egui::Sense::hover());
@@ -303,7 +295,7 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
     // Every field, style included: a field left out of this check silently
     // reverts on the next repaint.
     if music != before {
-        crate::dockmusic::save(&music);
+        app.music=music.clone(); app.persist(crate::dockmusic::FILE,music.clone());
     }
     if music.enabled {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
@@ -372,10 +364,14 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
         ));
         ui.add_space(6.0);
         if theme::primary(ui, true, t("Выбрать файл…", "Choose a file…")) {
-            match picture(app.dock_brightness, app.dock_spark_fix, keep.background) {
-                Ok(k) => upload(app, k, t("Картинка на доке", "Picture on the dock")),
-                Err(e) => app.notify(e, true),
-            }
+            let (brightness,fix,bg)=(app.dock_brightness,app.dock_spark_fix,keep.background);
+            app.bg("pick-image",move||{
+                let result=picture(brightness,fix,bg);
+                Box::new(move|app|match result {
+                    Ok(k)=>upload(app,k,t("Картинка на доке","Picture on the dock")),
+                    Err(e)=>app.notify(e,true)
+                })
+            });
         }
     });
 }

@@ -65,23 +65,37 @@ impl PadService {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.status.lock().unwrap().running = false;
+        if let Ok(mut s)=self.status.try_lock(){s.running=false;}
+    }
+
+    pub fn try_remap(&self,settings: RemapSettings) -> bool {
+        let mut slot=match self.remap.try_lock(){
+            Ok(slot)=>slot,
+            Err(std::sync::TryLockError::Poisoned(e))=>e.into_inner(),
+            Err(_)=>return false,
+        };
+        *slot=settings;
+        true
+    }
+
+    pub fn try_status(&self) -> Option<Status> {
+        self.status.try_lock().ok().map(|s|s.clone())
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        self.status.lock().unwrap_or_else(|e|e.into_inner()).clone()
     }
 
     pub fn live(&self) -> Live {
-        self.live.lock().unwrap().clone()
+        self.live.lock().unwrap_or_else(|e|e.into_inner()).clone()
     }
 
     pub fn set_remap(&self, settings: RemapSettings) {
-        *self.remap.lock().unwrap() = settings;
+        *self.remap.lock().unwrap_or_else(|e|e.into_inner()) = settings;
     }
 
     pub fn set_trigger_threshold(&self, value: i32) {
-        *self.trigger_threshold.lock().unwrap() = value;
+        *self.trigger_threshold.lock().unwrap_or_else(|e|e.into_inner()) = value;
     }
 
     fn spawn(self: Arc<Self>, mut sink: Box<dyn Sink + Send>) {
@@ -93,9 +107,9 @@ impl PadService {
                     return;
                 }
             };
-            pad.set_trigger_threshold(*self.trigger_threshold.lock().unwrap());
+            pad.set_trigger_threshold(*self.trigger_threshold.lock().unwrap_or_else(|e|e.into_inner()));
             {
-                let mut st = self.status.lock().unwrap();
+                let mut st = self.status.lock().unwrap_or_else(|e|e.into_inner());
                 st.source_ok = true;
                 st.last_error = None;
             }
@@ -104,7 +118,7 @@ impl PadService {
                 let edges: Edges = pad.poll();
                 if !edges.pressed.is_empty() || !edges.released.is_empty() {
                     calm = Instant::now();
-                    self.status.lock().unwrap().events += 1;
+                    self.status.lock().unwrap_or_else(|e|e.into_inner()).events += 1;
                     self.handle(&edges, &mut sink);
                 } else if calm.elapsed() > Duration::from_secs(2) {
                     // Nothing happening: a slow poll costs nothing and keeps the
@@ -117,7 +131,7 @@ impl PadService {
     }
 
     fn handle(&self, edges: &Edges, sink: &mut Box<dyn Sink + Send>) {
-        let settings = self.remap.lock().unwrap().clone();
+        let settings = self.remap.lock().unwrap_or_else(|e|e.into_inner()).clone();
         for button in &edges.pressed {
             // The layer check uses the state as it was *before* this press, so a
             // button cannot be its own layer key.
@@ -134,8 +148,8 @@ impl PadService {
                 match sink.fire(action) {
                     Ok(()) => {
                         let text = format!("{} → {}", button.label(), describe(action));
-                        self.live.lock().unwrap().last_action = Some(text.clone());
-                        let mut st = self.status.lock().unwrap();
+                        self.live.lock().unwrap_or_else(|e|e.into_inner()).last_action = Some(text.clone());
+                        let mut st = self.status.lock().unwrap_or_else(|e|e.into_inner());
                         st.last_action = Some(text);
                         st.actions += 1;
                     }
@@ -143,12 +157,12 @@ impl PadService {
                 }
             }
         }
-        self.live.lock().unwrap().held =
+        self.live.lock().unwrap_or_else(|e|e.into_inner()).held =
             edges.held.iter().map(|b| b.label().to_string()).collect();
     }
 
     fn set_error(&self, msg: impl Into<String>) {
-        let mut st = self.status.lock().unwrap();
+        let mut st = self.status.lock().unwrap_or_else(|e|e.into_inner());
         st.last_error = Some(msg.into());
         st.source_ok = false;
     }
