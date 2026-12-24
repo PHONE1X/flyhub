@@ -356,27 +356,47 @@ impl DockHandle {
         })
     }
 
-    /// One status report (239): whether a pad is docked and its battery step.
+    /// One status report (239). A is "charging", not "docked": at full
+    /// charge A drops to zero while S=6 and F=1 can indicate a seated pad,
+    /// but are not enough on their own to confirm fresh contact.
     pub fn read_status(&self) -> Result<Option<DockStatus>, String> {
         self.write_raw(&build(CMD_HEARTBEAT, &[]))?;
+        self.wait_status(1600)
+    }
+
+    /// Listen to unsolicited status reports without sending traffic to the
+    /// dock once a second. Drain queued reports after a long frame upload so
+    /// that an old charging state cannot trigger another upload.
+    pub fn wait_status(&self, wait_ms: u64) -> Result<Option<DockStatus>, String> {
         let mut buf = [0u8; 64];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1600);
-        while std::time::Instant::now() < deadline {
-            match self.dev.dev.read_timeout(&mut buf, 100) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let mut latest = None;
+        let mut drained = 0usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() && latest.is_none() {
+                return Ok(None);
+            }
+            let timeout = if latest.is_some() {
+                0
+            } else {
+                remaining.as_millis().min(200) as i32
+            };
+            let count = match self.dev.dev.read_timeout(&mut buf, timeout) {
                 Ok(n) if n >= 10 => {
-                    let d = reply_body(&buf[..n]);
-                    if d.len() > 2 && d[0] == MAGIC1 && d[1] == MAGIC2 && d[2] == REPORT_STATUS {
-                        return Ok(Some(DockStatus {
-                            charging: d[7] == 1,
-                            level: d[8],
-                        }));
+                    if let Some(status) = parse_status(&buf[..n]) {
+                        latest = Some(status);
                     }
+                    n
                 }
-                Ok(_) => {}
+                Ok(n) => n,
                 Err(e) => return Err(e.to_string()),
+            };
+            drained += usize::from(count > 0);
+            if latest.is_some() && timeout == 0 && (count == 0 || drained >= 64) {
+                return Ok(latest);
             }
         }
-        Ok(None)
     }
 
     /// Upload a whole lighting config. `frames` are already in the wire's order
@@ -438,10 +458,42 @@ impl DockHandle {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct DockStatus {
     pub charging: bool,
     pub level: u8,
+    pub reported_present: bool,
+    /// 00/06/01 is a full-charge hint only, not independent proof of contact:
+    /// F=1 can persist while the pad is away on its 2.4 GHz link.
+    pub full_hint: bool,
+}
+
+fn parse_status(data: &[u8]) -> Option<DockStatus> {
+    let d = reply_body(data);
+    if d.len() < 10 || !reply_for(d, REPORT_STATUS) {
+        return None;
+    }
+    let charging = d[7] == 1;
+    Some(DockStatus {
+        charging,
+        level: d[8],
+        reported_present: d[9] == 1,
+        full_hint: !charging && d[8] == 6 && d[9] == 1,
+    })
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn charge_full_and_empty_are_distinct() {
+        let packet = |a, s, f| [MAGIC1, MAGIC2, REPORT_STATUS, 8, 1, 0, 0x39, a, s, f];
+        assert_eq!(parse_status(&packet(1, 3, 1)), Some(DockStatus { charging: true, level: 3, reported_present: true, full_hint: false }));
+        assert_eq!(parse_status(&packet(0, 6, 1)), Some(DockStatus { charging: false, level: 6, reported_present: true, full_hint: true }));
+        assert_eq!(parse_status(&packet(0, 0, 0)), Some(DockStatus { charging: false, level: 0, reported_present: false, full_hint: false }));
+        assert!(parse_status(&packet(1, 2, 1)[..9]).is_none());
+    }
 }
 
 /// The header order is `frame count, period, brightness, mode, direction, count`

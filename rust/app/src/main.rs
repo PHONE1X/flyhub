@@ -20,6 +20,7 @@ mod trigger_writer;
 mod trigger_smoke;
 type DiskWrite = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 mod dockview;
+mod dockcharge;
 mod dockmusic;
 mod hotkeys;
 mod theme;
@@ -723,6 +724,31 @@ fn main() -> eframe::Result<()> {
         match flyhub_core::engine::daemon::try_load_user() {
             Ok(s) => println!("enabled={} auto={} only_pressed={}", s.enabled, s.auto, s.only_pressed),
             Err(e) => { eprintln!("{e}"); std::process::exit(2); }
+        }
+        return Ok(());
+    }
+    // Read-only, headless hardware check. Unknown subcommands must never be
+    // used as diagnostics: without this branch they would open the GUI.
+    if args.first().map(String::as_str) == Some("--dock-status") {
+        let result = (|| -> Result<(), String> {
+            let d = flyhub_core::proto::dock::DockHandle::open()?;
+            let info = d.read_info()?;
+            let status = d.read_status()?.ok_or("no dock status report")?;
+            let led = d.read_led()?;
+            println!("{}", serde_json::json!({
+                "charging": status.charging,
+                "full_hint": status.full_hint,
+                "level": status.level,
+                "reported_present": status.reported_present,
+                "power_display": info.show_animation_when_charging,
+                "sleep_when_charging": info.sleep_when_charging,
+                "light_mode": led.mode_name,
+            }));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("dock: {e}");
+            std::process::exit(2);
         }
         return Ok(());
     }

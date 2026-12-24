@@ -23,11 +23,22 @@ the Flydigi CD2 charging dock. Linux and Windows, one window, no vendor cloud.
   Charging ("Intelligent start"), Close With System — named for what they
   actually do, not just the vendor's label.
 - Eight lighting effects with live brightness, frame interval and colours.
-- **Fix green sparks**: keeps every non-zero channel at 32 or above. Below that
+- **Fix green sparks** for generated effects: keeps every non-zero channel at
+  32 or above. Below that
   the three dies inside each LED are not equally visible and green lights first,
   so a fading animation shows moving green specks instead of a smooth fade.
+  The modified stock charge wave uses the firmware palette and a dim grey bed
+  instead of the firmware's pure-black background.
 - Frame uploader: the cat animation, a clock, and anything else you can draw on
   the 162-LED wedge.
+- The native Rust `--dock-keeper` watches the dock's own contact reports (not
+  the receiver's USB presence). Two stable charging reports trigger a short
+  upward confirmation sweep, then the original CD2 charge wave with a grey
+  anti-spark background. At full charge the saved picture returns. An empty
+  dock never sends a false confirmation; after removal a long picture upload
+  waits until the controller's radio is no longer active.
+- `flyhub --dock-status` prints a read-only JSON contact/charge snapshot without
+  opening a window. The confirmation can be disabled on the Dock page.
 
 **Profiles**
 - The pad's own four slots, read and written: any of the nine extra buttons

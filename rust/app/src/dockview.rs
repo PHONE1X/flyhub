@@ -1,12 +1,12 @@
 //! Dock page, and the "keeper" that puts the picture back after the pad sleeps.
 
-use crate::{theme, App};
+use crate::{dockcharge::{self, Seat, SeatTracker}, theme, App};
 use eframe::egui;
 use flyhub_core::proto::{dock, effects};
 use std::time::Duration;
 
 /// Exactly what was last sent to the dock, so the keeper can send it again.
-#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 pub struct DockKeep {
     /// Put the picture back when the firmware turns the dock dark.
@@ -20,16 +20,35 @@ pub struct DockKeep {
     pub encode: bool,
     /// Grey floor for animations (second half of the sparks fix).
     pub background: u8,
+    /// CD2 report 239 drives a short confirmation and the modified stock wave.
+    pub charge_feedback: bool,
+}
+
+impl Default for DockKeep {
+    fn default() -> Self {
+        Self {
+            enabled: false, mode: 0, brightness: 0, period: 0, direction: 0,
+            colours: vec![], frames: vec![], encode: false, background: 0,
+            charge_feedback: true,
+        }
+    }
 }
 
 pub fn send(k: &DockKeep) -> Result<(), String> {
     let d = dock::DockHandle::open()?;
+    write_frames(&d, k.mode, k.brightness, k.period, k.direction, &k.colours, &k.frames, k.encode)
+}
+
+fn write_frames(
+    d: &dock::DockHandle, mode: u8, brightness: u8, period: u8, direction: u8,
+    colours: &[(u8, u8, u8)], frames: &[Vec<(u8, u8, u8)>], encode: bool,
+) -> Result<(), String> {
     // One frame of the new picture first, so the upload does not show a mix of
     // old and new frames while the packets go in.
-    if k.frames.len() > 1 {
-        let _ = d.write_led_config(k.mode, k.brightness, k.period, k.direction, &k.colours, &k.frames[..1], k.encode);
+    if frames.len() > 1 {
+        d.write_led_config(mode, brightness, period, direction, colours, &frames[..1], encode)?;
     }
-    d.write_led_config(k.mode, k.brightness, k.period, k.direction, &k.colours, &k.frames, k.encode).map(|_| ())
+    d.write_led_config(mode, brightness, period, direction, colours, frames, encode).map(|_| ())
 }
 
 fn upload(app: &mut App, k: DockKeep, ok: &'static str) {
@@ -38,6 +57,7 @@ fn upload(app: &mut App, k: DockKeep, ok: &'static str) {
     app.bg_write(ok, move || send(&k),move|app|{
         let mut cached=cached;
         cached.enabled=app.dock_keep.as_ref().is_some_and(|old|old.enabled);
+        cached.charge_feedback=app.dock_keep.as_ref().is_none_or(|old|old.charge_feedback);
         app.dock_keep=Some(cached.clone());
         app.persist("dock-keep.json",cached);
         reread_dock(app);
@@ -101,32 +121,174 @@ pub fn bench() {
     }
 }
 
-/// Background loop: watch the dock's 239 report; when a pad goes onto the dock
-/// with "Intelligent start" on, the firmware darkens the dock as the pad falls
-/// asleep — wait for that, then send the remembered picture again.
+fn show_modified_charge(d: &dock::DockHandle, level: u8) -> Result<(), String> {
+    let frames = dockcharge::stock_frames(level);
+    write_frames(d, dock::MODE_CUSTOM, 100, 1, 0, &[], &frames, false)
+}
+
+fn show_confirmation(d: &dock::DockHandle) -> Result<(), String> {
+    let frames = dockcharge::confirm_frames();
+    write_frames(d, dock::MODE_CUSTOM, 85, 3, 0, &[], &frames, false)?;
+    // Let the entire short sequence play before sending the ongoing picture.
+    std::thread::sleep(Duration::from_millis(850));
+    Ok(())
+}
+
+fn show_kept(d: &dock::DockHandle, keep: &DockKeep, one_frame: bool) -> Result<(), String> {
+    if !keep.enabled || keep.frames.is_empty() {
+        return d.write_led_config(dock::MODE_SOLID, 15, 1, 0, &[(32, 32, 32)], &[], false).map(|_| ());
+    }
+    if one_frame {
+        d.write_led_config(keep.mode, keep.brightness, keep.period, keep.direction,
+            &keep.colours, &keep.frames[..1], keep.encode).map(|_| ())
+    } else {
+        write_frames(d, keep.mode, keep.brightness, keep.period, keep.direction,
+            &keep.colours, &keep.frames, keep.encode)
+    }
+}
+
+fn pad_on_usb() -> bool {
+    flyhub_core::hid::list_flydigi().unwrap_or_default()
+        .iter().any(|n| n.product_id == 0x2401)
+}
+
+/// One reader owns the dock's unsolicited 239 reports. A confirmed contact
+/// gets a short rising sweep, then the stock wave with the grey anti-spark bed.
+/// A pad already docked at service startup gets the wave but no false "just
+/// docked" confirmation. No 50-frame picture upload while the radio is in use.
 pub fn keeper_loop() {
-    // Watch the pad itself, not the charging flag: at 100 % that flag flickers,
-    // and every flicker used to trigger a full 50-frame upload — six seconds of
-    // traffic on the hub the pad is plugged into, which showed up as stutter.
-    let mut was_present = true;
-    let mut last_restore = std::time::Instant::now() - Duration::from_secs(120);
+    let mut handle: Option<dock::DockHandle> = None;
+    let mut tracker = SeatTracker::default();
+    let mut shown: Option<Seat> = None;
+    let mut restore_later = false;
+    let mut last_retry: Option<std::time::Instant> = None;
+    let mut last_check = std::time::Instant::now();
+    let mut last_publish = std::time::Instant::now() - Duration::from_secs(10);
+    let mut published_active = false;
+    let mut keep_mtime = None;
+    let mut keep = DockKeep::default();
     loop {
-        let keep: DockKeep = crate::load_json("dock-keep.json");
-        if !keep.enabled || keep.frames.is_empty() {
+        let mtime = std::fs::metadata(crate::config_dir().join("dock-keep.json"))
+            .and_then(|m| m.modified()).ok();
+        if mtime != keep_mtime {
+            keep = crate::load_json("dock-keep.json");
+            keep_mtime = mtime;
+        }
+        if handle.is_none() {
+            handle = dock::DockHandle::open().ok();
+            tracker = SeatTracker::default();
+            shown = None;
+        }
+        let Some(d) = handle.as_ref() else {
             std::thread::sleep(Duration::from_secs(3));
             continue;
+        };
+        let status = match d.wait_status(1600) {
+            Ok(status) => status,
+            Err(e) => {
+                eprintln!("[flyhub-dock] report: {e}; reconnecting");
+                handle = None;
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        let change = status.and_then(|s| tracker.observe(s));
+        if let Some(c) = change {
+            eprintln!("[flyhub-dock] confirmed {:?}, new contact={}", c.seat, c.confirm);
+            if c.seat != Seat::Empty {
+                restore_later = false;
+            }
         }
-        let present = flyhub_core::hid::list_flydigi().unwrap_or_default().iter().any(|n| n.product_id == 0x2401);
-        // Pad just left the air: it fell asleep on the dock. Put the picture back.
-        // The pad talks over the dock's hub, so this six-second upload happens
-        // only when the pad is gone, never while it is being used.
-        if was_present && !present && last_restore.elapsed() > Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(1500));
-            let _ = send(&keep);
-            last_restore = std::time::Instant::now();
+        let Some(seat) = tracker.current() else { continue };
+        let charge_active = keep.charge_feedback && matches!(seat, Seat::Charging(_));
+        if charge_active && (!published_active || last_publish.elapsed() >= Duration::from_secs(8)) {
+            dockcharge::publish(true);
+            published_active = true;
+            last_publish = std::time::Instant::now();
         }
-        was_present = present;
-        std::thread::sleep(Duration::from_secs(1));
+        if last_retry.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) {
+            continue;
+        }
+        // A powered-on pad can receive input via the dongle in the dock's USB
+        // hub. Only a single still frame is sent on removal; defer the full
+        // animation until the radio link is down.
+        if seat == Seat::Empty && restore_later && !pad_on_usb() {
+            match show_kept(d, &keep, false) {
+                Ok(()) => { restore_later = false; last_retry = None; }
+                Err(e) => {
+                    eprintln!("[flyhub-dock] deferred restore: {e}");
+                    last_retry = Some(std::time::Instant::now());
+                }
+            }
+        }
+        if last_check.elapsed() >= Duration::from_secs(30) {
+            last_check = std::time::Instant::now();
+            // Firmware can replace our wave with its own sparkly charge mode.
+            if matches!(seat, Seat::Charging(_)) && shown == Some(seat)
+                && d.read_led().is_ok_and(|led| led.mode != dock::MODE_CUSTOM)
+            {
+                shown = None;
+            }
+            if seat == Seat::Empty && shown == Some(Seat::Empty) && !restore_later
+                && !pad_on_usb() && keep.enabled
+                && d.read_led().is_ok_and(|led| led.mode != keep.mode)
+            {
+                shown = None;
+            }
+        }
+        let desired = if keep.charge_feedback { seat } else { Seat::Empty };
+        if shown == Some(desired) {
+            if !charge_active && (published_active || last_publish.elapsed() >= Duration::from_secs(8)) {
+                dockcharge::publish(false);
+                published_active = false;
+                last_publish = std::time::Instant::now();
+            }
+            continue;
+        }
+        let result = match desired {
+            Seat::Charging(level) => {
+                if change.is_some_and(|c| c.confirm) {
+                    show_confirmation(d).and_then(|_| show_modified_charge(d, level))
+                } else {
+                    show_modified_charge(d, level)
+                }
+            }
+            Seat::Full => {
+                if change.is_some_and(|c| c.confirm) {
+                    show_confirmation(d).and_then(|_| show_kept(d, &keep, false))
+                } else {
+                    show_kept(d, &keep, false)
+                }
+            }
+            Seat::Empty => {
+                if shown.is_none() && keep.enabled {
+                    // On boot, do not overwrite an already custom picture.
+                    if d.read_led().is_ok_and(|led| led.mode == keep.mode) {
+                        shown = Some(Seat::Empty);
+                        dockcharge::publish(false);
+                        published_active = false;
+                        last_publish = std::time::Instant::now();
+                        continue;
+                    }
+                }
+                let short = pad_on_usb();
+                let r = show_kept(d, &keep, short);
+                if r.is_ok() { restore_later = short && keep.enabled && keep.frames.len() > 1; }
+                r
+            }
+        };
+        match result {
+            Ok(()) => { shown = Some(desired); last_retry = None; }
+            Err(e) => {
+                eprintln!("[flyhub-dock] {:?}: {e}; retry in 20s", desired);
+                last_retry = Some(std::time::Instant::now());
+            }
+        }
+        if !charge_active {
+            dockcharge::publish(false);
+            published_active = false;
+            last_publish = std::time::Instant::now();
+        }
     }
 }
 pub fn dock(ui: &mut egui::Ui, app: &mut App) {
@@ -185,10 +347,19 @@ pub fn dock(ui: &mut egui::Ui, app: &mut App) {
                 app.dock_keep=Some(keep.clone());
             }
         });
+        theme::row(ui, t("Подтверждать зарядку", "Confirm charging"), Some(t(
+            "После двух отчётов о зарядке док коротко подсвечивается снизу вверх, затем показывает исправленную стоковую волну. Без зарядного тока сигнала нет: уже полный пад док не всегда позволяет отличить от снятого. На полном заряде возвращается твоя картинка.",
+            "Two charging reports trigger a rising sweep, then the modified stock wave. Without charging current (including an already full pad) the dock cannot always confirm contact.",
+        )), |ui| {
+            if theme::toggle(ui, &mut keep.charge_feedback) {
+                app.persist("dock-keep.json", keep.clone());
+                app.dock_keep = Some(keep.clone());
+            }
+        });
         let mut show = info.show_animation_when_charging;
         theme::row(ui, t("Заводская анимация заряда", "Stock charge animation"), Some(t(
-            "Несовместима с «Пад засыпает на доке» — проверено: пад пропадает, док тёмный.",
-            "Incompatible with pad-sleeps-on-dock.",
+            "Оставь выключенной для исправленной анимации FlyHub: эта настройка включает именно искрящую анимацию прошивки. Также несовместима с «Пад засыпает на доке».",
+            "Leave off for FlyHub's modified wave: this switch enables the firmware's sparkly animation. Also incompatible with pad-sleeps-on-dock.",
         )), |ui| {
             if theme::toggle(ui, &mut show) {
                 app.bg_write(t("Анимация заряда: записано", "Saved"), move || dock::DockHandle::open().and_then(|d| d.send(dock::CMD_SHOW_ANIMATION, &[show as u8], 500, 32).map(|_| ())), reread_dock);
@@ -403,6 +574,7 @@ fn build_effect(app: &App, bg: u8) -> Result<DockKeep, String> {
         encode: false,
         background: bg,
         enabled: false,
+        charge_feedback: true,
     })
 }
 
@@ -473,4 +645,21 @@ pub fn seed_cat() {
     effects::apply_spark_floor(&mut frames, 32);
     let k = DockKeep { enabled: true, mode: dock::MODE_CUSTOM, brightness: 90, period: 3, frames, encode: false, background: 10, ..Default::default() };
     let _ = crate::save_json("dock-keep.json", &k);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DockKeep;
+
+    #[test]
+    fn existing_saved_picture_keeps_charge_confirmation_enabled() {
+        let old = r#"{"enabled":true,"mode":3,"brightness":90,"frames":[],"background":2}"#;
+        let saved: DockKeep = serde_json::from_str(old).unwrap();
+        assert!(saved.enabled);
+        assert!(saved.charge_feedback);
+        assert_eq!(saved.background, 2);
+        let disabled: DockKeep = serde_json::from_str(
+            r#"{"enabled":true,"charge_feedback":false}"#).unwrap();
+        assert!(!disabled.charge_feedback);
+    }
 }

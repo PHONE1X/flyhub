@@ -38,7 +38,7 @@ impl PadBusy {
         self.last.elapsed() < std::time::Duration::from_secs(4)
     }
 }
-use flyhub_core::proto::{dock, effects};
+use flyhub_core::proto::dock;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -256,7 +256,9 @@ pub fn music_loop() {
         if !cfg.enabled {
             if was_on {
                 // Left the picture frozen on one frame: put the whole thing back.
-                restore();
+                if !crate::dockcharge::active() {
+                    restore();
+                }
                 was_on = false;
             }
             std::thread::sleep(Duration::from_secs(3));
@@ -472,7 +474,19 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
         let mut quiet_since: Option<Instant> = None;
         let mut phase = 0.0f32;
         let mut seen_beat = beat_seq_w.load(std::sync::atomic::Ordering::Relaxed);
+        let mut charge_check = Instant::now() - Duration::from_secs(1);
+        let mut charge_override = false;
         while running_w.load(std::sync::atomic::Ordering::Relaxed) {
+            if charge_check.elapsed() >= Duration::from_millis(200) {
+                charge_override = crate::dockcharge::active();
+                charge_check = Instant::now();
+            }
+            if charge_override {
+                // Charging confirmation and the stock wave have priority over
+                // beat writes from this separate process.
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
             let l = f32::from_bits(level_w.load(std::sync::atomic::Ordering::Relaxed));
             let p = f32::from_bits(pulse_w.load(std::sync::atomic::Ordering::Relaxed));
             let under = &base_for_writer[next % base_for_writer.len()];
@@ -527,7 +541,9 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let _ = dock.write(&base_for_writer[next % base_for_writer.len()], keep_brightness);
+        if !crate::dockcharge::active() {
+            let _ = dock.write(&base_for_writer[next % base_for_writer.len()], keep_brightness);
+        }
     });
 
     let mut beat = Beat::new(cfg.sensitivity);
