@@ -27,16 +27,17 @@ the Flydigi CD2 charging dock. Linux and Windows, one window, no vendor cloud.
   32 or above. Below that
   the three dies inside each LED are not equally visible and green lights first,
   so a fading animation shows moving green specks instead of a smooth fade.
-  The modified stock charge wave uses the firmware palette and a dim grey bed
-  instead of the firmware's pure-black background.
+  The charging loop also keeps every channel at or above 32 and never goes dark.
 - Frame uploader: the cat animation, a clock, and anything else you can draw on
   the 162-LED wedge.
 - The native Rust `--dock-keeper` watches the dock's own contact reports (not
-  the receiver's USB presence). Two stable charging reports trigger a short
-  upward confirmation sweep, then the original CD2 charge wave with a grey
-  anti-spark background. At full charge the saved picture returns. An empty
-  dock never sends a false confirmation; after removal a long picture upload
-  waits until the controller's radio is no longer active.
+  the receiver's USB presence). Two stable reports with charging current start
+  one small, seamless 8-frame amber loop. It is not re-uploaded when the
+  reported battery step changes. An empty dock never sends a false
+  confirmation; the saved picture returns as one still frame while the
+  controller is online, and its full animation after the gamepad goes offline.
+  Short charging interruptions are ignored so a reconnect cannot alternate
+  the picture with the charging loop.
 - `flyhub --dock-status` prints a read-only JSON contact/charge snapshot without
   opening a window. The confirmation can be disabled on the Dock page.
 

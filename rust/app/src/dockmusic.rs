@@ -482,8 +482,8 @@ fn run(cfg: &MusicCfg) -> Result<(), String> {
                 charge_check = Instant::now();
             }
             if charge_override {
-                // Charging confirmation and the stock wave have priority over
-                // beat writes from this separate process.
+                // The charging loop has priority over beat writes from this
+                // separate process.
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
